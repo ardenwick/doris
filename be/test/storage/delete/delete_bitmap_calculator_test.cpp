@@ -23,11 +23,14 @@
 #include <gtest/gtest-test-part.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "core/block/block.h"
 #include "core/field.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/file_reader.h"
@@ -35,7 +38,9 @@
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "storage/index/primary_key_index.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/row_cursor.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/test_segment_writer.h"
 #include "storage/segment/vertical_segment_writer.h"
@@ -147,6 +152,7 @@ public:
     }
 
     void TearDown() override {
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kSegmentDir).ok());
     }
 
@@ -296,6 +302,184 @@ TEST_F(DeleteBitmapCalculatorTest, has_sequence_column) {
     run_test(4, 100, 2, true, 1, 4933, 1, 15);
     run_test(10, 1000, 2, true, 1, 4933, 1, 50);
     run_test(10, 8192, 2, true, 1, 4933, 1, 100);
+}
+
+namespace {
+
+struct NullableSeqRow {
+    int32_t k;
+    std::optional<int32_t> seq;
+    int32_t v;
+};
+
+Block build_nullable_seq_block(const TabletSchema& schema,
+                               const std::vector<NullableSeqRow>& rows) {
+    Block block = schema.create_storage_block();
+    auto columns = std::move(block).mutate_columns();
+    for (const auto& r : rows) {
+        columns[0]->insert_data(reinterpret_cast<const char*>(&r.k), sizeof(r.k));
+        if (r.seq.has_value()) {
+            columns[1]->insert_data(reinterpret_cast<const char*>(&(*r.seq)), sizeof(*r.seq));
+        } else {
+            columns[1]->insert_default();
+        }
+        columns[2]->insert_data(reinterpret_cast<const char*>(&r.v), sizeof(r.v));
+    }
+    block.set_columns(std::move(columns));
+    return block;
+}
+
+void build_nullable_seq_segment(TabletSchemaSPtr schema, uint32_t segment_id,
+                                const std::vector<NullableSeqRow>& rows,
+                                std::shared_ptr<segment_v2::Segment>* out_seg,
+                                const std::string& segment_dir) {
+    std::string filename = fmt::format("{}_{}.dat", rowset_id.to_string(), segment_id);
+    std::string path = fmt::format("{}/{}", segment_dir, filename);
+    auto fs = io::global_local_filesystem();
+
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(fs->create_file(path, &file_writer).ok());
+
+    RowsetWriterContext rowset_ctx;
+    rowset_ctx.tablet_id = 100;
+
+    VerticalSegmentWriterOptions opts;
+    opts.enable_unique_key_merge_on_write = true;
+    opts.rowset_ctx = &rowset_ctx;
+
+    VerticalSegmentWriter writer(file_writer.get(), segment_id, schema, nullptr, nullptr, opts,
+                                 nullptr);
+    ASSERT_TRUE(writer.init().ok());
+
+    Block block = build_nullable_seq_block(*schema, rows);
+    ASSERT_TRUE(writer.append_block(&block, 0, rows.size()).ok());
+
+    uint64_t file_size = 0;
+    uint64_t index_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    ASSERT_TRUE(writer.finalize_footer(&file_size).ok());
+    ASSERT_TRUE(file_writer->close().ok());
+
+    ASSERT_TRUE(segment_v2::Segment::open(fs, path, 100, segment_id, rowset_id, schema,
+                                          io::FileReaderOptions {}, out_seg)
+                        .ok());
+    ASSERT_EQ(rows.size(), (*out_seg)->num_rows());
+}
+
+std::string encode_nullable_seq_lookup_key(const TabletSchema& schema, int32_t k,
+                                           std::optional<int32_t> seq) {
+    Block block = build_nullable_seq_block(schema, {{k, seq, 0}});
+    RowKeyEncoder encoder(schema, /*mow=*/true);
+    std::string encoded =
+            encoder.full_encode_primary_keys({block.get_by_position(0).column.get()}, 0);
+    encoder.append_seq_suffix(&encoded, block.get_by_position(1).column.get(), 0);
+    return encoded;
+}
+
+} // namespace
+
+TEST_F(DeleteBitmapCalculatorTest, nullable_sequence_null_vs_int_min) {
+    constexpr int32_t kIntMin = std::numeric_limits<int32_t>::min();
+    TabletSchemaSPtr schema = create_schema(
+            {create_int_key(0), create_int_sequence_value(1, /*is_nullable=*/true),
+             create_int_value(2)},
+            UNIQUE_KEYS);
+    ASSERT_TRUE(schema->has_sequence_col());
+
+    std::vector<std::shared_ptr<segment_v2::Segment>> segments(2);
+    // Segment 0: k=1 has INT_MIN, k=2 has NULL, k=3 has NULL, k=4 has INT_MIN.
+    build_nullable_seq_segment(schema, 0,
+                               {{1, kIntMin, 10},
+                                {2, std::nullopt, 20},
+                                {3, std::nullopt, 30},
+                                {4, kIntMin, 40}},
+                               &segments[0], kSegmentDir);
+    // Segment 1: k=1 has NULL (must lose to INT_MIN in seg 0),
+    //            k=2 has INT_MIN (must beat NULL in seg 0),
+    //            k=3 has NULL (tie -> higher seg id wins, delete seg 0),
+    //            k=4 has INT_MIN (tie -> higher seg id wins, delete seg 0).
+    build_nullable_seq_segment(schema, 1,
+                               {{1, std::nullopt, 11},
+                                {2, kIntMin, 21},
+                                {3, std::nullopt, 31},
+                                {4, kIntMin, 41}},
+                               &segments[1], kSegmentDir);
+
+    size_t seq_col_len = schema->column(schema->sequence_col_idx()).length() + 1;
+    MergeIndexDeleteBitmapCalculator calculator;
+    ASSERT_TRUE(calculator.init(rowset_id, segments, seq_col_len).ok());
+    DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(0);
+    ASSERT_TRUE(calculator.calculate_all(delete_bitmap).ok());
+
+    std::set<std::pair<uint32_t, uint32_t>> deleted;
+    for (const auto& [bitmap_key, row_ids] : delete_bitmap->delete_bitmap) {
+        auto seg_id = std::get<1>(bitmap_key);
+        for (auto row_id : row_ids) {
+            deleted.emplace(seg_id, row_id);
+        }
+    }
+    std::set<std::pair<uint32_t, uint32_t>> expected {{1, 0}, {0, 1}, {0, 2}, {0, 3}};
+    EXPECT_EQ(deleted, expected);
+}
+
+TEST_F(DeleteBitmapCalculatorTest, lookup_row_key_nullable_sequence_null_vs_int_min) {
+    constexpr int32_t kIntMin = std::numeric_limits<int32_t>::min();
+    TabletSchemaSPtr schema = create_schema(
+            {create_int_key(0), create_int_sequence_value(1, /*is_nullable=*/true),
+             create_int_value(2)},
+            UNIQUE_KEYS);
+    ASSERT_TRUE(schema->has_sequence_col());
+
+    std::shared_ptr<segment_v2::Segment> segment;
+    build_nullable_seq_segment(
+            schema, 0, {{1, kIntMin, 10}, {2, std::nullopt, 20}, {3, kIntMin + 1, 30}}, &segment,
+            kSegmentDir);
+
+    OlapReaderStatistics stats;
+    RowLocation loc;
+    std::string encoded_seq;
+
+    // NULL < INT_MIN: incoming NULL must lose with KEY_ALREADY_EXISTS.
+    std::string k1_null = encode_nullable_seq_lookup_key(*schema, 1, std::nullopt);
+    Status st = segment->lookup_row_key(Slice(k1_null), schema.get(), /*with_seq_col=*/true,
+                                        /*with_rowid=*/false, &loc, &stats, &encoded_seq);
+    EXPECT_TRUE(st.is<ErrorCode::KEY_ALREADY_EXISTS>()) << st;
+
+    // INT_MIN == INT_MIN: incoming INT_MIN overwrites existing INT_MIN.
+    std::string k1_min = encode_nullable_seq_lookup_key(*schema, 1, kIntMin);
+    st = segment->lookup_row_key(Slice(k1_min), schema.get(), /*with_seq_col=*/true,
+                                 /*with_rowid=*/false, &loc, &stats, &encoded_seq);
+    EXPECT_TRUE(st.ok()) << st;
+    EXPECT_EQ(loc.row_id, 0);
+    EXPECT_EQ(encoded_seq.size(), 5);
+    EXPECT_EQ(static_cast<uint8_t>(encoded_seq[0]), KeyConsts::KEY_NORMAL_MARKER);
+
+    // INT_MIN > NULL: incoming INT_MIN overwrites existing NULL.
+    std::string k2_min = encode_nullable_seq_lookup_key(*schema, 2, kIntMin);
+    st = segment->lookup_row_key(Slice(k2_min), schema.get(), /*with_seq_col=*/true,
+                                 /*with_rowid=*/false, &loc, &stats, &encoded_seq);
+    EXPECT_TRUE(st.ok()) << st;
+    EXPECT_EQ(loc.row_id, 1);
+    EXPECT_EQ(encoded_seq.size(), 5);
+    EXPECT_EQ(static_cast<uint8_t>(encoded_seq[0]), KeyConsts::KEY_NULL_FIRST_MARKER);
+
+    // NULL == NULL: incoming NULL overwrites existing NULL.
+    std::string k2_null = encode_nullable_seq_lookup_key(*schema, 2, std::nullopt);
+    st = segment->lookup_row_key(Slice(k2_null), schema.get(), /*with_seq_col=*/true,
+                                 /*with_rowid=*/false, &loc, &stats, &encoded_seq);
+    EXPECT_TRUE(st.ok()) << st;
+    EXPECT_EQ(loc.row_id, 1);
+
+    // NULL < INT_MIN + 1 and INT_MIN < INT_MIN + 1.
+    std::string k3_null = encode_nullable_seq_lookup_key(*schema, 3, std::nullopt);
+    st = segment->lookup_row_key(Slice(k3_null), schema.get(), /*with_seq_col=*/true,
+                                 /*with_rowid=*/false, &loc, &stats);
+    EXPECT_TRUE(st.is<ErrorCode::KEY_ALREADY_EXISTS>()) << st;
+
+    std::string k3_min = encode_nullable_seq_lookup_key(*schema, 3, kIntMin);
+    st = segment->lookup_row_key(Slice(k3_min), schema.get(), /*with_seq_col=*/true,
+                                 /*with_rowid=*/false, &loc, &stats);
+    EXPECT_TRUE(st.is<ErrorCode::KEY_ALREADY_EXISTS>()) << st;
 }
 
 } // namespace doris

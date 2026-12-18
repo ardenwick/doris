@@ -1332,12 +1332,10 @@ Status Segment::lookup_row_key(const Slice& key, const TabletSchema* latest_sche
         }
 
         if (with_seq_col && segment_has_seq_col) {
-            // compare sequence id
-            Slice sequence_id =
-                    Slice(key.get_data() + key_without_seq.get_size() + 1, seq_col_length - 1);
-            Slice previous_sequence_id =
-                    Slice(sought_key.get_data() + sought_key_without_seq.get_size() + 1,
-                          seq_col_length - 1);
+            // compare sequence id (include the leading null marker byte so NULL < min value)
+            Slice sequence_id = Slice(key.get_data() + key_without_seq.get_size(), seq_col_length);
+            Slice previous_sequence_id = Slice(
+                    sought_key.get_data() + sought_key_without_seq.get_size(), seq_col_length);
             if (sequence_id.compare(previous_sequence_id) < 0) {
                 return Status::Error<ErrorCode::KEY_ALREADY_EXISTS>(
                         "key with higher sequence id exists");

@@ -124,11 +124,12 @@ bool MergeIndexDeleteBitmapCalculatorContext::Comparator::operator()(
         return cmp_result > 0;
     }
     if (_sequence_length > 0) {
-        // greater sequence value popped first
+        // greater sequence value popped first; include the leading null marker byte so
+        // NULL sorts strictly below the minimum non-null value
         auto key1_sequence_val =
-                Slice(key1.get_data() + key1_without_seq.get_size() + 1, _sequence_length - 1);
+                Slice(key1.get_data() + key1_without_seq.get_size(), _sequence_length);
         auto key2_sequence_val =
-                Slice(key2.get_data() + key2_without_seq.get_size() + 1, _sequence_length - 1);
+                Slice(key2.get_data() + key2_without_seq.get_size(), _sequence_length);
         cmp_result = key1_sequence_val.compare(key2_sequence_val);
         if (cmp_result != 0) {
             return cmp_result < 0;
