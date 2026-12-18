@@ -417,6 +417,26 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
         Assertions.assertFalse(cols.contains(Column.SEQUENCE_COL));
         Assertions.assertFalse(cols.contains(Column.generateBeforeColName(Column.SEQUENCE_COL)));
+
+        // Case-insensitive AFTER <lastKey> and AFTER <valueCol> must keep AFTER and BEFORE column orders aligned.
+        alterTable("ALTER TABLE test." + tableName + " ADD COLUMN v_after_key VARCHAR(16) AFTER K1", connectContext);
+        jobSize++;
+        waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        Assertions.assertEquals(cols.indexOf("k1") + 1, cols.indexOf("v_after_key"));
+        Assertions.assertEquals(cols.indexOf("v_after_key") + 1, cols.indexOf("v1"));
+        Assertions.assertEquals(cols.indexOf(Column.generateBeforeColName("v_after_key")) + 1,
+                cols.indexOf(Column.generateBeforeColName("v1")));
+
+        alterTable("ALTER TABLE test." + tableName + " ADD COLUMN v_after_val INT AFTER V1", connectContext);
+        jobSize++;
+        waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+
+        cols = tbl.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName).collect(Collectors.toList());
+        Assertions.assertEquals(cols.indexOf("v1") + 1, cols.indexOf("v_after_val"));
+        Assertions.assertEquals(cols.indexOf(Column.generateBeforeColName("v1")) + 1,
+                cols.indexOf(Column.generateBeforeColName("v_after_val")));
     }
 
     @Test

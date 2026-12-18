@@ -1695,4 +1695,129 @@ TEST_F(ChangelogDeriveTest, RejectsSchemaWithoutHiddenColumns) {
     EXPECT_NE(st.to_string().find("misses its hidden columns"), std::string::npos) << st;
 }
 
+// Ordinal-based changelog derivation must reject normal column name/order swaps (even when types
+// match, which would otherwise silently swap column data) and type mismatches (which would
+// otherwise crash on assert_cast).
+TEST_F(ChangelogDeriveTest, RejectsNormalColumnOrderOrTypeMismatch) {
+    auto tablets = create_changelog_tablets(/*tablet_id=*/8961, TKeysType::DUP_KEYS, /*mow=*/false);
+    auto source_schema = create_changelog_pu_source_schema(); // [k1(INT), v1(INT), v2(INT), ds]
+
+    auto run_with_changelog_pb = [&](const TabletSchemaPB& pb) {
+        auto changelog_schema = std::make_shared<TabletSchema>();
+        changelog_schema->init_from_pb(pb);
+
+        RowsetWriterContext rwc;
+        rwc.tablet = tablets.changelog;
+        rwc.tablet_schema = changelog_schema;
+        rwc.write_type = DataWriteType::TYPE_DIRECT;
+        rwc.write_changelog_opt().enable = true;
+        auto& cfg = rwc.write_changelog_opt().write_changelog_config();
+        cfg.source.tablet_schema = source_schema;
+        cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
+        cfg.source.is_transient_rowset_writer = false;
+        cfg.write_before = false;
+        register_segment_lsns(rwc, 1);
+
+        auto chain = build_transform_chain(rwc);
+        TransformExecContext ctx = exec_ctx(changelog_schema, &rwc);
+        ctx.tablet = tablets.changelog;
+
+        Block block = source_schema->create_storage_block();
+        for (size_t cid = 0; cid < source_schema->num_columns(); ++cid) {
+            block.get_by_position(cid).column->assert_mutable()->insert_default();
+        }
+        return chain.apply(ctx, &block);
+    };
+
+    // Case 1: Same-type value columns v1 and v2 swapped in changelog schema.
+    {
+        TabletSchemaPB pb;
+        tablets.changelog->tablet_schema()->to_schema_pb(&pb);
+        pb.mutable_column(1)->set_name("v2");
+        pb.mutable_column(2)->set_name("v1");
+        auto st = run_with_changelog_pb(pb);
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("changelog column mismatch at ordinal 1"), std::string::npos)
+                << st;
+    }
+
+    // Case 2: Same name, different type (BIGINT vs INT).
+    {
+        TabletSchemaPB pb;
+        tablets.changelog->tablet_schema()->to_schema_pb(&pb);
+        pb.mutable_column(1)->set_type("BIGINT");
+        pb.mutable_column(1)->set_length(8);
+        pb.mutable_column(1)->set_index_length(8);
+        auto st = run_with_changelog_pb(pb);
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("changelog column mismatch at ordinal 1"), std::string::npos)
+                << st;
+    }
+}
+
+// When write_before is true, BEFORE columns must also match source value column order and types.
+TEST_F(ChangelogDeriveTest, RejectsBeforeColumnOrderOrTypeMismatch) {
+    auto tablets =
+            create_changelog_tablets(/*tablet_id=*/8971, TKeysType::UNIQUE_KEYS, /*mow=*/true);
+    auto source_schema = create_changelog_pu_source_schema(); // [k1(INT), v1(INT), v2(INT), ds]
+    auto base_before_schema = create_changelog_before_schema();
+
+    auto run_with_changelog_pb = [&](const TabletSchemaPB& pb) {
+        auto changelog_schema = std::make_shared<TabletSchema>();
+        changelog_schema->init_from_pb(pb);
+
+        RowsetWriterContext rwc;
+        rwc.tablet = tablets.changelog;
+        rwc.tablet_schema = changelog_schema;
+        rwc.write_type = DataWriteType::TYPE_DIRECT;
+        rwc.write_changelog_opt().enable = true;
+        auto& cfg = rwc.write_changelog_opt().write_changelog_config();
+        cfg.source.tablet_schema = source_schema;
+        cfg.source.base_tablet = tablets.source;
+        cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
+        cfg.source.is_transient_rowset_writer = false;
+        cfg.source.mow_context = make_mow_context(100, {});
+        cfg.write_before = true;
+        register_segment_lsns(rwc, 1);
+
+        auto chain = build_transform_chain(rwc);
+        TransformExecContext ctx = exec_ctx(changelog_schema, &rwc);
+        ctx.tablet = tablets.changelog;
+        ctx.mow_context = cfg.source.mow_context;
+
+        Block block = source_schema->create_storage_block();
+        for (size_t cid = 0; cid < source_schema->num_columns(); ++cid) {
+            block.get_by_position(cid).column->assert_mutable()->insert_default();
+        }
+        return chain.apply(ctx, &block);
+    };
+
+    // Case 1: BEFORE columns swapped while AFTER columns remain aligned.
+    {
+        TabletSchemaPB pb;
+        base_before_schema->to_schema_pb(&pb);
+        pb.mutable_column(3)->set_name(changelog::build_before_column_name("v2"));
+        pb.mutable_column(4)->set_name(changelog::build_before_column_name("v1"));
+        auto st = run_with_changelog_pb(pb);
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("changelog before-column mismatch at ordinal 0"),
+                  std::string::npos)
+                << st;
+    }
+
+    // Case 2: BEFORE column type differs from source value column type.
+    {
+        TabletSchemaPB pb;
+        base_before_schema->to_schema_pb(&pb);
+        pb.mutable_column(3)->set_type("BIGINT");
+        pb.mutable_column(3)->set_length(8);
+        pb.mutable_column(3)->set_index_length(8);
+        auto st = run_with_changelog_pb(pb);
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("changelog before-column mismatch at ordinal 0"),
+                  std::string::npos)
+                << st;
+    }
+}
+
 } // namespace doris

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <optional>
 #include <span>
+#include <string_view>
 
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
@@ -43,6 +44,67 @@ namespace {
 
 // Number of changelog system columns: TSO, LSN, op.
 constexpr uint32_t CHANGELOG_COLNUM = 3;
+
+bool column_types_match(const TabletColumn& a, const TabletColumn& b) {
+    if (a.type() != b.type() || a.get_subtype_count() != b.get_subtype_count()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < a.get_subtype_count(); ++i) {
+        if (!column_types_match(a.get_sub_column(i), b.get_sub_column(i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_matching_before_column_name(std::string_view source_lower_name,
+                                    std::string_view changelog_lower_name) {
+    constexpr std::string_view kPrefix = "__doris_changelog_before_";
+    constexpr std::string_view kSuffix = "__";
+    return changelog_lower_name.size() ==
+                   kPrefix.size() + source_lower_name.size() + kSuffix.size() &&
+           changelog_lower_name.starts_with(kPrefix) && changelog_lower_name.ends_with(kSuffix) &&
+           changelog_lower_name.substr(kPrefix.size(), source_lower_name.size()) ==
+                   source_lower_name;
+}
+
+// emit_changelog_block and fill_before_columns populate output columns by ordinal, so verify each
+// normal and BEFORE slot matches the source column's name and type to prevent any schema order
+// divergence from turning into silent column swapping or bad-cast crashes.
+Status validate_changelog_column_alignment(const ChangelogDeriveContext& c, int64_t tablet_id) {
+    for (size_t ordinal = 0; ordinal < c.normal_source_cids.size(); ++ordinal) {
+        const auto& src_col = c.source_schema->column(c.normal_source_cids[ordinal]);
+        const uint32_t cl_cid = c.normal_col_start + cast_set<uint32_t>(ordinal);
+        const auto& cl_col = c.changelog_schema->column(cl_cid);
+        if (src_col.name_lower_case() != cl_col.name_lower_case() ||
+            !column_types_match(src_col, cl_col)) {
+            return Status::InternalError<false>(
+                    "changelog column mismatch at ordinal {} (cid={}): expected {}({}), actual "
+                    "{}({}), tablet_id={}",
+                    ordinal, cl_cid, src_col.name(),
+                    TabletColumn::get_string_by_field_type(src_col.type()), cl_col.name(),
+                    TabletColumn::get_string_by_field_type(cl_col.type()), tablet_id);
+        }
+    }
+    if (c.write_before) {
+        for (size_t ordinal = 0; ordinal < c.value_source_cids.size(); ++ordinal) {
+            const auto& src_col = c.source_schema->column(c.value_source_cids[ordinal]);
+            const uint32_t cl_cid = c.before_col_start + cast_set<uint32_t>(ordinal);
+            const auto& cl_col = c.changelog_schema->column(cl_cid);
+            if (!is_matching_before_column_name(src_col.name_lower_case(),
+                                                cl_col.name_lower_case()) ||
+                !column_types_match(src_col, cl_col)) {
+                return Status::InternalError<false>(
+                        "changelog before-column mismatch at ordinal {} (cid={}): expected {}({}), "
+                        "actual {}({}), tablet_id={}",
+                        ordinal, cl_cid, changelog::build_before_column_name(src_col.name()),
+                        TabletColumn::get_string_by_field_type(src_col.type()), cl_col.name(),
+                        TabletColumn::get_string_by_field_type(cl_col.type()), tablet_id);
+            }
+        }
+    }
+    return Status::OK();
+}
 
 // Runs the primary-key historical lookup over `block`'s source key (+seq)
 // columns, leaving the planned reads and the op for each row in `retriever` for
@@ -236,7 +298,7 @@ Status resolve_changelog_context(TransformExecContext& ctx, const Block* block,
                 expected_before_columns, CHANGELOG_COLNUM, c->write_before,
                 ctx.rowset_ctx->tablet_id);
     }
-    return Status::OK();
+    return validate_changelog_column_alignment(*c, ctx.rowset_ctx->tablet_id);
 }
 
 // A view over the delete-sign column, or nullopt when the schema has no

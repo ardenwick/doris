@@ -18,3 +18,18 @@
 0	4	4	4	40	40	400	\N	\N	\N
 1	3	3	3	33	30	300	\N	30	300
 
+-- !after_key_case_base --
+1	h1	101	1001
+2	h2	200	2000
+
+-- !after_key_case_stream --
+1	\N	100	\N	APPEND
+1	\N	100	\N	UPDATE_BEFORE
+1	h1	101	1001	UPDATE_AFTER
+2	h2	200	2000	APPEND
+
+-- !after_key_case_tvf --
+0	1	\N	100	\N	\N	\N	\N
+0	2	h2	200	2000	\N	\N	\N
+1	1	h1	101	1001	\N	100	\N
+

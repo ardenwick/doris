@@ -403,7 +403,9 @@ public class SchemaChangeHandler extends AlterHandler {
             return ColumnPosition.FIRST;
         }
         String lastCol = columnPosition.getLastCol();
-        if (lastCol.equals(lastKeyCol)) {
+        // Column names in Doris are case-insensitive; a key column has no before-image column,
+        // so AFTER <lastKeyCol> must map the before-image column to after lastValueCol (the first before slot).
+        if (lastCol.equalsIgnoreCase(lastKeyCol)) {
             return new ColumnPosition(before ? lastValueCol : lastKeyCol);
         }
         return new ColumnPosition(before ? Column.generateBeforeColName(lastCol) : lastCol);
