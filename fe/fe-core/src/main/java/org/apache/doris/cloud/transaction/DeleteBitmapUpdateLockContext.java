@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TabletMeta;
 
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 
 import java.util.List;
 import java.util.Map;
@@ -37,6 +38,7 @@ public class DeleteBitmapUpdateLockContext {
     private Map<Long, Map<Long, Set<Long>>> backendToPartitionTablets;
     private Map<Long, List<Long>> tableToTabletList;
     private Map<Long, TabletMeta> tabletToTabletMeta;
+    private Set<Long> changelogTabletIds;
 
     public DeleteBitmapUpdateLockContext(long lockId) {
         this.lockId = lockId;
@@ -49,6 +51,7 @@ public class DeleteBitmapUpdateLockContext {
         backendToPartitionTablets = Maps.newHashMap();
         tableToTabletList = Maps.newHashMap();
         tabletToTabletMeta = Maps.newHashMap();
+        changelogTabletIds = Sets.newHashSet();
     }
 
     public long getLockId() {
@@ -89,6 +92,10 @@ public class DeleteBitmapUpdateLockContext {
 
     public Map<Long, TabletMeta> getTabletToTabletMeta() {
         return tabletToTabletMeta;
+    }
+
+    public Set<Long> getChangelogTabletIds() {
+        return changelogTabletIds;
     }
 
 }

@@ -36,6 +36,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.CloudOlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStream;
@@ -81,6 +82,7 @@ import org.apache.doris.thrift.TCloudVersionInfo;
 import org.apache.doris.thrift.TFrontendSyncCloudVersionRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
@@ -120,6 +122,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.Collectors;
 
 public class CloudGlobalTransactionMgrTest {
 
@@ -1499,6 +1502,91 @@ public class CloudGlobalTransactionMgrTest {
         context.getSessionVariable().cloudPartitionVersionCacheTtlMs = Long.MAX_VALUE;
         context.getSessionVariable().cloudTableVersionCacheTtlMs = Long.MAX_VALUE;
         context.setThreadLocalInfo();
+    }
+
+    @Test
+    public void testGetPartitionSubTxnIdsSkipsChangelogTablets() throws Exception {
+        FakeEnv.setEnv(masterEnv);
+        long dbId = CatalogTestUtil.testDbId1;
+        long tableId = 900100L;
+        long partitionId = 900101L;
+        long baseIndexId = 900102L;
+        long changelogIndexId = 900103L;
+        long baseTabletId = 900104L;
+        long changelogTabletId = 900105L;
+        long backendId = CatalogTestUtil.testBackendId1;
+
+        TabletMeta baseMeta = new TabletMeta(dbId, tableId, partitionId, baseIndexId, 0,
+                TStorageMedium.HDD, false);
+        TabletMeta changelogMeta = new TabletMeta(dbId, tableId, partitionId, changelogIndexId, 0,
+                TStorageMedium.HDD, true);
+
+        MaterializedIndex baseIndex = new MaterializedIndex(baseIndexId, MaterializedIndex.IndexState.NORMAL);
+        baseIndex.addTablet(new LocalTablet(baseTabletId), baseMeta);
+        MaterializedIndex changelogIndex = new MaterializedIndex(changelogIndexId, MaterializedIndex.IndexState.NORMAL);
+        changelogIndex.setIsChangelog(true);
+        changelogIndex.addTablet(new LocalTablet(changelogTabletId), changelogMeta);
+
+        CloudPartition partition = new CloudPartition(partitionId, "p1", baseIndex,
+                new RandomDistributionInfo(1), dbId, tableId);
+        partition.createRollupIndex(changelogIndex);
+
+        OlapTable mowTable = new OlapTable(tableId, "mow_changelog_subtxn", List.of(), KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new RandomDistributionInfo(1));
+        mowTable.setEnableUniqueKeyMergeOnWrite(true);
+        mowTable.addPartition(partition);
+
+        try {
+            List<SubTransactionState> subTransactionStates = List.of(
+                    new SubTransactionState(2001L, mowTable, List.of(
+                            new TTabletCommitInfo(baseTabletId, backendId),
+                            new TTabletCommitInfo(changelogTabletId, backendId)),
+                            SubTransactionState.SubTransactionType.INSERT),
+                    new SubTransactionState(2002L, mowTable, List.of(
+                            new TTabletCommitInfo(baseTabletId, backendId),
+                            new TTabletCommitInfo(changelogTabletId, backendId)),
+                            SubTransactionState.SubTransactionType.INSERT),
+                    new SubTransactionState(2003L, mowTable, List.of(
+                            new TTabletCommitInfo(baseTabletId, backendId),
+                            new TTabletCommitInfo(changelogTabletId, backendId)),
+                            SubTransactionState.SubTransactionType.DELETE),
+                    new SubTransactionState(2004L, mowTable, List.of(
+                            new TTabletCommitInfo(baseTabletId, backendId),
+                            new TTabletCommitInfo(changelogTabletId, backendId)),
+                            SubTransactionState.SubTransactionType.INSERT));
+
+            List<TabletCommitInfo> tabletCommitInfos = subTransactionStates.stream()
+                    .flatMap(s -> s.getTabletCommitInfos().stream())
+                    .map(c -> new TabletCommitInfo(c.getTabletId(), c.getBackendId()))
+                    .collect(Collectors.toList());
+
+            CloudGlobalTransactionMgr cloudTransMgr = (CloudGlobalTransactionMgr) masterTransMgr;
+            DeleteBitmapUpdateLockContext lockContext = new DeleteBitmapUpdateLockContext(2001L);
+            cloudTransMgr.getPartitionInfo(List.of(mowTable), tabletCommitInfos, lockContext);
+
+            Assertions.assertTrue(lockContext.getTabletToTabletMeta().containsKey(baseTabletId));
+            Assertions.assertFalse(lockContext.getTabletToTabletMeta().containsKey(changelogTabletId));
+            Assertions.assertTrue(lockContext.getChangelogTabletIds().contains(changelogTabletId));
+            Assertions.assertFalse(lockContext.getChangelogTabletIds().contains(baseTabletId));
+            Assertions.assertEquals(List.of(baseTabletId), lockContext.getTableToTabletList().get(tableId));
+
+            Map<Long, List<Long>> partitionToSubTxnIds = cloudTransMgr.getPartitionSubTxnIds(
+                    subTransactionStates, lockContext);
+            Assertions.assertEquals(Map.of(partitionId, List.of(2001L, 2002L, 2003L, 2004L)), partitionToSubTxnIds);
+
+            // A missing non-changelog tablet must still fail fast rather than being silently ignored.
+            long unknownTabletId = 900199L;
+            List<SubTransactionState> invalidSubTxns = List.of(
+                    new SubTransactionState(2005L, mowTable, List.of(
+                            new TTabletCommitInfo(unknownTabletId, backendId)),
+                            SubTransactionState.SubTransactionType.INSERT));
+            NullPointerException ex = Assertions.assertThrows(NullPointerException.class,
+                    () -> cloudTransMgr.getPartitionSubTxnIds(invalidSubTxns, lockContext));
+            Assertions.assertTrue(ex.getMessage().contains(String.valueOf(unknownTabletId)));
+        } finally {
+            masterEnv.getTabletInvertedIndex().deleteTablet(baseTabletId);
+            masterEnv.getTabletInvertedIndex().deleteTablet(changelogTabletId);
+        }
     }
 
     private TxnInfoPB buildTxnInfo(long transactionId) {

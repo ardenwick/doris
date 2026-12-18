@@ -1165,11 +1165,14 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         return mowTableList;
     }
 
-    private Map<Long, List<Long>> getPartitionSubTxnIds(List<SubTransactionState> subTransactionStates,
-            Map<Long, List<Long>> tableToTabletList, Map<Long, TabletMeta> tabletToTabletMeta) {
+    Map<Long, List<Long>> getPartitionSubTxnIds(List<SubTransactionState> subTransactionStates,
+            DeleteBitmapUpdateLockContext lockContext) {
         if (subTransactionStates == null) {
             return null;
         }
+        Map<Long, List<Long>> tableToTabletList = lockContext.getTableToTabletList();
+        Map<Long, TabletMeta> tabletToTabletMeta = lockContext.getTabletToTabletMeta();
+        Set<Long> changelogTabletIds = lockContext.getChangelogTabletIds();
         Map<Long, List<Long>> partitionToSubTxnIds = Maps.newHashMap();
         for (SubTransactionState subTransactionState : subTransactionStates) {
             if (!tableToTabletList.containsKey(subTransactionState.getTable().getId())) {
@@ -1177,7 +1180,12 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 continue;
             }
             for (TTabletCommitInfo ci : subTransactionState.getTabletCommitInfos()) {
+                if (changelogTabletIds.contains(ci.getTabletId())) {
+                    // Changelog tablets are intentionally skipped in getPartitionInfo.
+                    continue;
+                }
                 TabletMeta tabletMeta = tabletToTabletMeta.get(ci.getTabletId());
+                Preconditions.checkNotNull(tabletMeta, "tabletMeta not found for tablet %s", ci.getTabletId());
                 long partitionId = tabletMeta.getPartitionId();
                 List<Long> subTxnIds = partitionToSubTxnIds.computeIfAbsent(partitionId, k -> Lists.newArrayList());
                 if (!subTxnIds.contains(subTransactionState.getSubTransactionId())) {
@@ -1188,7 +1196,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         return partitionToSubTxnIds;
     }
 
-    private void getPartitionInfo(List<OlapTable> tableList,
+    void getPartitionInfo(List<OlapTable> tableList,
             List<TabletCommitInfo> tabletCommitInfos,
             DeleteBitmapUpdateLockContext lockContext) throws MetaNotFoundException {
         Map<Long, OlapTable> tableMap = Maps.newHashMap();
@@ -1202,7 +1210,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         List<TabletMeta> tabletMetaList = tabletInvertedIndex.getTabletMetaList(tabletIds);
         for (int i = 0; i < tabletMetaList.size(); i++) {
             long tabletId = tabletIds.get(i);
-            if (lockContext.getTabletToTabletMeta().containsKey(tabletId)) {
+            if (lockContext.getTabletToTabletMeta().containsKey(tabletId)
+                    || lockContext.getChangelogTabletIds().contains(tabletId)) {
                 continue;
             }
             TabletMeta tabletMeta = tabletMetaList.get(i);
@@ -1221,6 +1230,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             }
             if (index.isChangelog()) {
                 // Changelog delete bitmap is derived and saved by its base tablet.
+                lockContext.getChangelogTabletIds().add(tabletId);
                 continue;
             }
 
@@ -1801,8 +1811,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                             "The partition info is empty, table may be dropped, txnid=" + transactionId);
                 }
                 Map<Long, List<Long>> partitionToSubTxnIds = getPartitionSubTxnIds(subTransactionStates,
-                        lockContext.getTableToTabletList(),
-                        lockContext.getTabletToTabletMeta());
+                        lockContext);
                 backendToPartitionInfos = getCalcDeleteBitmapInfo(
                         lockContext, partitionToSubTxnIds);
             }
