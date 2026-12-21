@@ -19,13 +19,16 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.binlog.BinlogTestUtils;
 import org.apache.doris.catalog.OlapTableWrapper.PartitionScanState;
+import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -96,6 +99,48 @@ public class OlapTableWrapperTest {
         Assertions.assertTrue(table.getEnableUniqueKeyMergeOnWrite());
         Assertions.assertEquals(KeysType.DUP_KEYS, wrapper.getKeysType());
         Assertions.assertFalse(wrapper.getEnableUniqueKeyMergeOnWrite());
+        Assertions.assertFalse(wrapper.isMorTable());
+    }
+
+    @Test
+    public void testWrappersDelegateIndexesAndReadOnlyTableMetadata() {
+        OlapTable table = newTestTable(BinlogTestUtils.newTestChangelogConfig(true, false), KeysType.UNIQUE_KEYS);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        table.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V2);
+        table.setBloomFilterInfo(Sets.newHashSet("k1"), 0.03);
+        table.setColocateGroup("cg_test");
+        table.setStoreRowColumn(true);
+
+        Column valueCol = table.getColumn("v1");
+        Index invertedIndex = new Index(1001L, "idx_v1", Lists.newArrayList("v1"), IndexType.INVERTED,
+                Map.of("parser", "chinese", "lower_case", "false"), "test inverted index");
+        table.setIndexes(Lists.newArrayList(invertedIndex));
+
+        OlapTableWrapper tableWrapper = new OlapTableWrapper(table);
+        OlapChangelogTableWrapper changelogWrapper = new OlapChangelogTableWrapper(table);
+
+        for (OlapTableWrapper wrapper : Lists.newArrayList(tableWrapper, changelogWrapper)) {
+            Assertions.assertSame(table.getTableProperty(), wrapper.getTableProperty());
+            Assertions.assertEquals(table.getIndexes(), wrapper.getIndexes());
+            Assertions.assertEquals(table.getIndexIds(), wrapper.getIndexIds());
+            Assertions.assertTrue(wrapper.hasIndexOfType(IndexType.INVERTED));
+            Assertions.assertSame(table.getTableIndexes(), wrapper.getTableIndexes());
+            Assertions.assertEquals(table.getIndexesMap(), wrapper.getIndexesMap());
+            Assertions.assertEquals(invertedIndex, wrapper.getInvertedIndex(valueCol, null));
+            Assertions.assertEquals(invertedIndex, wrapper.getInvertedIndex(valueCol, null, null));
+            Assertions.assertEquals(invertedIndex, wrapper.getInvertedIndexByStoragePath(valueCol, null, null));
+            Assertions.assertEquals(TInvertedIndexFileStorageFormat.V2, wrapper.getInvertedIndexFileStorageFormat());
+            Assertions.assertEquals(table.getCopiedBfColumns(), wrapper.getCopiedBfColumns());
+            Assertions.assertEquals(0.03, wrapper.getBfFpp());
+            Assertions.assertTrue(wrapper.isColocateTable());
+            Assertions.assertEquals("cg_test", wrapper.getColocateGroup());
+            Assertions.assertEquals(Boolean.TRUE, wrapper.storeRowColumn());
+        }
+
+        Assertions.assertTrue(tableWrapper.getEnableUniqueKeyMergeOnWrite());
+        Assertions.assertFalse(tableWrapper.isMorTable());
+        Assertions.assertFalse(changelogWrapper.getEnableUniqueKeyMergeOnWrite());
+        Assertions.assertFalse(changelogWrapper.isMorTable());
     }
 
     @Test

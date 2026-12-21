@@ -17,9 +17,11 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
@@ -98,6 +100,96 @@ public class OlapTableWrapper extends OlapTable {
     @Override
     public boolean getVariantEscapeDotsInKeys() {
         return originTable.getVariantEscapeDotsInKeys();
+    }
+
+    @Override
+    public TableProperty getTableProperty() {
+        return originTable.getTableProperty();
+    }
+
+    @Override
+    public List<Index> getIndexes() {
+        return originTable.getIndexes();
+    }
+
+    @Override
+    public List<Long> getIndexIds() {
+        return originTable.getIndexIds();
+    }
+
+    @Override
+    public boolean hasIndexOfType(IndexType indexType) {
+        return originTable.hasIndexOfType(indexType);
+    }
+
+    @Override
+    public TableIndexes getTableIndexes() {
+        return originTable.getTableIndexes();
+    }
+
+    @Override
+    public Map<String, Index> getIndexesMap() {
+        return originTable.getIndexesMap();
+    }
+
+    @Override
+    public boolean hasVariantValuesIndex(Column column) {
+        return originTable.hasVariantValuesIndex(column);
+    }
+
+    @Override
+    public Index getVariantValuesIndex(Column column, String analyzer) {
+        return originTable.getVariantValuesIndex(column, analyzer);
+    }
+
+    @Override
+    public Index getInvertedIndex(Column column, List<String> subPath) {
+        return originTable.getInvertedIndex(column, subPath);
+    }
+
+    @Override
+    public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
+        return originTable.getInvertedIndex(column, subPath, analyzer);
+    }
+
+    @Override
+    public Index getInvertedIndexByStoragePath(Column column, List<String> storagePath, String analyzer) {
+        return originTable.getInvertedIndexByStoragePath(column, storagePath, analyzer);
+    }
+
+    @Override
+    public TInvertedIndexFileStorageFormat getInvertedIndexFileStorageFormat() {
+        return originTable.getInvertedIndexFileStorageFormat();
+    }
+
+    @Override
+    public TInvertedIndexFileStorageFormat getInvertedIndexFileStorageFormatForPartition(long partitionId) {
+        return originTable.getInvertedIndexFileStorageFormatForPartition(partitionId);
+    }
+
+    @Override
+    public Set<String> getCopiedBfColumns() {
+        return originTable.getCopiedBfColumns();
+    }
+
+    @Override
+    public double getBfFpp() {
+        return originTable.getBfFpp();
+    }
+
+    @Override
+    public boolean isColocateTable() {
+        return originTable.isColocateTable();
+    }
+
+    @Override
+    public String getColocateGroup() {
+        return originTable.getColocateGroup();
+    }
+
+    @Override
+    public Boolean storeRowColumn() {
+        return originTable.storeRowColumn();
     }
 
     public OlapTable getOriginTable() {
