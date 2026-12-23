@@ -4350,14 +4350,16 @@ int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
             return -1;
         }
 
-        // Find and mark the small file entry as deleted
-        // Use tablet_id and rowset_id to match entry instead of path,
-        // because path format may vary with path_version (with or without shard prefix)
+        // Find and mark the small file entry as deleted.
+        // Match by (tablet_id, rowset_id, offset, size) instead of path because path format may
+        // vary with path_version (with or without shard prefix), and segment files (.dat) of the
+        // same (tablet_id, rowset_id) may share the same packed file.
         auto* entries = packed_info.mutable_slices();
         bool found = false;
         bool already_deleted = false;
         for (auto& entry : *entries) {
-            if (entry.tablet_id() == tablet_id && entry.rowset_id() == rowset_id) {
+            if (entry.tablet_id() == tablet_id && entry.rowset_id() == rowset_id &&
+                entry.offset() == packed_loc.offset() && entry.size() == packed_loc.size()) {
                 if (!entry.deleted()) {
                     entry.set_deleted(true);
                     if (!entry.corrected()) {
@@ -4376,7 +4378,9 @@ int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
                     .tag("instance_id", instance_id_)
                     .tag("tablet_id", tablet_id)
                     .tag("rowset_id", rowset_id)
-                    .tag("packed_file_path", packed_file_path);
+                    .tag("packed_file_path", packed_file_path)
+                    .tag("offset", packed_loc.offset())
+                    .tag("size", packed_loc.size());
             return 0;
         }
 
@@ -4385,7 +4389,9 @@ int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
                     .tag("instance_id", instance_id_)
                     .tag("tablet_id", tablet_id)
                     .tag("rowset_id", rowset_id)
-                    .tag("packed_file_path", packed_file_path);
+                    .tag("packed_file_path", packed_file_path)
+                    .tag("offset", packed_loc.offset())
+                    .tag("size", packed_loc.size());
             return 0;
         }
 

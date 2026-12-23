@@ -3279,6 +3279,211 @@ TEST(RecyclerTest, recycle_tablet_packed_file_ref_count) {
     ASSERT_FALSE(list_iter->has_next());
 }
 
+TEST(RecyclerTest, decrement_delete_bitmap_packed_file_shared_with_segment) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view kResourceId = "shared_dbm_packed_file";
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    auto obj_info = instance.add_obj_info();
+    obj_info->set_id(std::string(kResourceId));
+    obj_info->set_ak(config::test_s3_ak);
+    obj_info->set_sk(config::test_s3_sk);
+    obj_info->set_endpoint(config::test_s3_endpoint);
+    obj_info->set_region(config::test_s3_region);
+    obj_info->set_bucket(config::test_s3_bucket);
+    obj_info->set_prefix(std::string(kResourceId));
+
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+
+    constexpr int64_t tablet_id = 40104;
+    const std::string rowset_id = "shared_packed_rowset";
+    constexpr int64_t kSegSize = 128;
+    constexpr int64_t kDbmSize = 64;
+
+    // Case 1: Segment (.dat) and delete bitmap (_delete_bitmap.db) of the same
+    // (tablet_id, rowset_id) share one packed file. Decrementing segment first
+    // and delete bitmap second must mark both slices deleted and recycle the packed file.
+    {
+        const std::string shared_packed_path =
+                fmt::format("data/merge_file/{}/shared_case1.dat", tablet_id);
+        const std::string seg_path = segment_path(tablet_id, rowset_id, 0);
+        const std::string dbm_path = delete_bitmap_path(tablet_id, rowset_id);
+
+        doris::RowsetMetaCloudPB rs_meta;
+        rs_meta.set_rowset_id(0);
+        rs_meta.set_rowset_id_v2(rowset_id);
+        rs_meta.set_tablet_id(tablet_id);
+        rs_meta.set_resource_id(std::string(kResourceId));
+        rs_meta.set_num_segments(1);
+        auto& seg_loc = (*rs_meta.mutable_packed_slice_locations())[seg_path];
+        seg_loc.set_packed_file_path(shared_packed_path);
+        seg_loc.set_offset(0);
+        seg_loc.set_size(kSegSize);
+
+        DeleteBitmapStoragePB dbm_storage;
+        dbm_storage.set_store_in_fdb(false);
+        auto* dbm_loc = dbm_storage.mutable_packed_slice_location();
+        dbm_loc->set_packed_file_path(shared_packed_path);
+        dbm_loc->set_offset(kSegSize);
+        dbm_loc->set_size(kDbmSize);
+
+        PackedFileInfoPB packed_info;
+        packed_info.set_ref_cnt(2);
+        packed_info.set_total_slice_num(2);
+        packed_info.set_total_slice_bytes(kSegSize + kDbmSize);
+        packed_info.set_remaining_slice_bytes(kSegSize + kDbmSize);
+        packed_info.set_state(PackedFileInfoPB::NORMAL);
+        packed_info.set_resource_id(std::string(kResourceId));
+        packed_info.set_corrected(true);
+
+        auto* seg_slice = packed_info.add_slices();
+        seg_slice->set_path(seg_path);
+        seg_slice->set_offset(0);
+        seg_slice->set_size(kSegSize);
+        seg_slice->set_deleted(false);
+        seg_slice->set_corrected(true);
+        seg_slice->set_tablet_id(tablet_id);
+        seg_slice->set_rowset_id(rowset_id);
+        seg_slice->set_txn_id(next_small_file_txn_id());
+
+        auto* dbm_slice = packed_info.add_slices();
+        dbm_slice->set_path(dbm_path);
+        dbm_slice->set_offset(kSegSize);
+        dbm_slice->set_size(kDbmSize);
+        dbm_slice->set_deleted(false);
+        dbm_slice->set_corrected(true);
+        dbm_slice->set_tablet_id(tablet_id);
+        dbm_slice->set_rowset_id(rowset_id);
+        dbm_slice->set_txn_id(seg_slice->txn_id());
+
+        const std::string packed_key = packed_file_key({instance_id, shared_packed_path});
+        const std::string dbm_key =
+                versioned::meta_delete_bitmap_key({instance_id, tablet_id, rowset_id});
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+        txn->put(packed_key, packed_info.SerializeAsString());
+        cloud::blob_put(txn.get(), dbm_key, dbm_storage, 0);
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+        ASSERT_EQ(0, accessor->put_file(shared_packed_path, "shared payload"));
+
+        // Step 1: Decrement segment slice ref count.
+        ASSERT_EQ(0, recycler.decrement_packed_file_ref_counts(rs_meta));
+
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+        std::string val;
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn->get(packed_key, &val));
+        PackedFileInfoPB after_seg;
+        ASSERT_TRUE(after_seg.ParseFromString(val));
+        EXPECT_EQ(1, after_seg.ref_cnt());
+        EXPECT_EQ(kDbmSize, after_seg.remaining_slice_bytes());
+        EXPECT_TRUE(after_seg.slices(0).deleted());
+        EXPECT_FALSE(after_seg.slices(1).deleted());
+
+        // Step 2: Decrement delete bitmap slice ref count.
+        InstanceRecycler::DeleteBitmapStorageType storage_type =
+                InstanceRecycler::DeleteBitmapStorageType::NOT_FOUND;
+        ASSERT_EQ(0, recycler.decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rowset_id,
+                                                                             &storage_type));
+        EXPECT_EQ(InstanceRecycler::DeleteBitmapStorageType::PACKED_FILE, storage_type);
+
+        // Both slices are now deleted, so packed file KV and object must be removed.
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND, txn->get(packed_key, &val));
+        EXPECT_EQ(1, accessor->exists(shared_packed_path));
+    }
+
+    // Case 2: Decrementing delete bitmap slice while segment slice is still alive must only
+    // mark the delete bitmap slice deleted (matched by offset & size) and be idempotent.
+    {
+        const std::string rowset_id2 = "shared_packed_rowset_2";
+        const std::string other_rowset_id = "other_rowset";
+        const std::string shared_packed_path =
+                fmt::format("data/merge_file/{}/shared_case2.dat", tablet_id);
+        constexpr int64_t kOtherSize = 256;
+
+        DeleteBitmapStoragePB dbm_storage;
+        dbm_storage.set_store_in_fdb(false);
+        auto* dbm_loc = dbm_storage.mutable_packed_slice_location();
+        dbm_loc->set_packed_file_path(shared_packed_path);
+        dbm_loc->set_offset(kSegSize);
+        dbm_loc->set_size(kDbmSize);
+
+        PackedFileInfoPB packed_info;
+        packed_info.set_ref_cnt(3);
+        packed_info.set_total_slice_num(3);
+        packed_info.set_total_slice_bytes(kSegSize + kDbmSize + kOtherSize);
+        packed_info.set_remaining_slice_bytes(kSegSize + kDbmSize + kOtherSize);
+        packed_info.set_state(PackedFileInfoPB::NORMAL);
+        packed_info.set_resource_id(std::string(kResourceId));
+
+        auto* seg_slice = packed_info.add_slices();
+        seg_slice->set_path(segment_path(tablet_id, rowset_id2, 0));
+        seg_slice->set_offset(0);
+        seg_slice->set_size(kSegSize);
+        seg_slice->set_deleted(false);
+        seg_slice->set_tablet_id(tablet_id);
+        seg_slice->set_rowset_id(rowset_id2);
+        seg_slice->set_txn_id(next_small_file_txn_id());
+
+        auto* dbm_slice = packed_info.add_slices();
+        dbm_slice->set_path(delete_bitmap_path(tablet_id, rowset_id2));
+        dbm_slice->set_offset(kSegSize);
+        dbm_slice->set_size(kDbmSize);
+        dbm_slice->set_deleted(false);
+        dbm_slice->set_tablet_id(tablet_id);
+        dbm_slice->set_rowset_id(rowset_id2);
+        dbm_slice->set_txn_id(seg_slice->txn_id());
+
+        auto* other_slice = packed_info.add_slices();
+        other_slice->set_path(segment_path(tablet_id, other_rowset_id, 0));
+        other_slice->set_offset(kSegSize + kDbmSize);
+        other_slice->set_size(kOtherSize);
+        other_slice->set_deleted(false);
+        other_slice->set_tablet_id(tablet_id);
+        other_slice->set_rowset_id(other_rowset_id);
+        other_slice->set_txn_id(next_small_file_txn_id());
+
+        const std::string packed_key = packed_file_key({instance_id, shared_packed_path});
+        const std::string dbm_key =
+                versioned::meta_delete_bitmap_key({instance_id, tablet_id, rowset_id2});
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+        txn->put(packed_key, packed_info.SerializeAsString());
+        cloud::blob_put(txn.get(), dbm_key, dbm_storage, 0);
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+        ASSERT_EQ(0, accessor->put_file(shared_packed_path, "shared payload 2"));
+
+        InstanceRecycler::DeleteBitmapStorageType storage_type =
+                InstanceRecycler::DeleteBitmapStorageType::NOT_FOUND;
+        ASSERT_EQ(0, recycler.decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rowset_id2,
+                                                                             &storage_type));
+        EXPECT_EQ(InstanceRecycler::DeleteBitmapStorageType::PACKED_FILE, storage_type);
+
+        // Re-running should be an idempotent no-op and must not touch the segment slice.
+        ASSERT_EQ(0, recycler.decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rowset_id2,
+                                                                             &storage_type));
+        EXPECT_EQ(InstanceRecycler::DeleteBitmapStorageType::PACKED_FILE, storage_type);
+
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+        std::string val;
+        ASSERT_EQ(TxnErrorCode::TXN_OK, txn->get(packed_key, &val));
+        PackedFileInfoPB updated;
+        ASSERT_TRUE(updated.ParseFromString(val));
+        EXPECT_EQ(2, updated.ref_cnt());
+        EXPECT_EQ(kSegSize + kOtherSize, updated.remaining_slice_bytes());
+        EXPECT_FALSE(updated.slices(0).deleted());
+        EXPECT_TRUE(updated.slices(1).deleted());
+        EXPECT_TRUE(updated.slices(1).corrected());
+        EXPECT_FALSE(updated.slices(2).deleted());
+        EXPECT_EQ(0, accessor->exists(shared_packed_path));
+    }
+}
+
 TEST(RecyclerTest, delete_bitmap_collect_shard_keys) {
     auto txn_kv = std::make_shared<MemTxnKv>();
     ASSERT_EQ(txn_kv->init(), 0);
