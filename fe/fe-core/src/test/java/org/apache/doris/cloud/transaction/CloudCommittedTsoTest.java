@@ -93,7 +93,7 @@ public class CloudCommittedTsoTest {
     }
 
     @Test
-    public void testRpcFailureIsFencedButMaybeCommittedIsReleased() throws Exception {
+    public void testRpcFailureAndMaybeCommittedAreFenced() throws Exception {
         Env env = Mockito.mock(Env.class);
         TSOService tsoService = Mockito.mock(TSOService.class);
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
@@ -128,9 +128,18 @@ public class CloudCommittedTsoTest {
                     () -> commit.invoke(new CloudGlobalTransactionMgr(),
                             Cloud.CommitTxnRequest.newBuilder().setDbId(1).setTxnId(10),
                             Collections.emptyList(), 10L, false, Collections.emptyList(), Collections.emptyList()));
-            Mockito.verify(tsoService).abandonCommitTso(1, 10, 500);
-            Mockito.verify(tsoService, Mockito.never()).fenceAndAbandonCommitTso(
+            Mockito.verify(tsoService).fenceAndAbandonCommitTso(1, 10, 500);
+            Mockito.verify(tsoService, Mockito.never()).abandonCommitTso(
                     Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
+            Mockito.clearInvocations(tsoService);
+
+            UserException fenceFailure = new UserException("Failed to fence an uncertain commit TSO");
+            Mockito.doThrow(fenceFailure).when(tsoService).fenceAndAbandonCommitTso(1, 10, 500);
+            InvocationTargetException error = Assertions.assertThrows(InvocationTargetException.class,
+                    () -> commit.invoke(new CloudGlobalTransactionMgr(),
+                            Cloud.CommitTxnRequest.newBuilder().setDbId(1).setTxnId(10),
+                            Collections.emptyList(), 10L, false, Collections.emptyList(), Collections.emptyList()));
+            Assertions.assertSame(fenceFailure, error.getCause());
         }
     }
 

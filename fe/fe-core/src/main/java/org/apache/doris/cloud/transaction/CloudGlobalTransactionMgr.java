@@ -1029,7 +1029,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         MetaServiceCode code = commitTxnResponse.getStatus().getCode();
         if (commitTxnRequest.hasCommitTso()) {
             if (code == MetaServiceCode.KV_TXN_MAYBE_COMMITTED) {
-                Env.getCurrentEnv().getTSOService().abandonCommitTso(
+                Env.getCurrentEnv().getTSOService().fenceAndAbandonCommitTso(
                         commitTxnRequest.getDbId(), transactionId, commitTxnRequest.getCommitTso());
             } else if (code == MetaServiceCode.OK || code == MetaServiceCode.TXN_ALREADY_VISIBLE
                     || code == MetaServiceCode.TXN_ALREADY_ABORTED) {
