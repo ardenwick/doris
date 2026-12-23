@@ -2198,6 +2198,8 @@ Status CloudMetaMgr::update_delete_bitmap(const CloudTablet& tablet, int64_t loc
                 "test update delete bitmap failed, tablet_id: {}, lock_id: {}", tablet.tablet_id(),
                 lock_id);
     });
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::update_delete_bitmap.before_rpc", Status::OK(),
+                                      &req);
     auto st = retry_rpc(MetaServiceRPC::UPDATE_DELETE_BITMAP, req, &res,
                         &MetaService_Stub::update_delete_bitmap,
                         {

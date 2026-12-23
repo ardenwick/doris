@@ -29,8 +29,10 @@
 #include <shared_mutex>
 #include <tuple>
 
+#include "cloud/cloud_engine_calc_delete_bitmap_task.h"
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_storage_engine.h"
+#include "cloud/cloud_txn_delete_bitmap_cache.h"
 #include "cloud/cloud_warm_up_manager.h"
 #include "common/config.h"
 #include "cpp/sync_point.h"
@@ -39,6 +41,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/creators.h"
 #include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
@@ -2243,6 +2246,270 @@ TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest, TestNoStalePathConflictWithC
     ASSERT_TRUE(_tablet->rowset_map().count(Version(0, 1)));
     ASSERT_TRUE(_tablet->rowset_map().count(Version(2, 6)));
     ASSERT_FALSE(_tablet->has_stale_rowsets());
+}
+
+class CloudEngineCalcDeleteBitmapTaskTest : public testing::Test {
+public:
+    CloudEngineCalcDeleteBitmapTaskTest() : _engine(EngineOptions {}) {}
+
+    void SetUp() override {
+        _engine._txn_delete_bitmap_cache = std::make_unique<CloudTxnDeleteBitmapCache>(1024 * 1024);
+        ASSERT_TRUE(_engine._txn_delete_bitmap_cache->init().ok());
+
+        auto base_req = testutil::create_tablet_request(
+                /*tablet_id=*/20001, /*schema_hash=*/101, /*partition_id=*/30001,
+                /*short_key_column_count=*/1, TKeysType::UNIQUE_KEYS,
+                {{"k1", TPrimitiveType::INT, true, false},
+                 {"v1", TPrimitiveType::INT, false, true}});
+        base_req.tablet_schema.__set_is_in_memory(false);
+        testutil::enable_changelog(&base_req);
+
+        TabletMetaSharedPtr base_meta(new TabletMeta(
+                1001, 2, 20001, 20002, 101, 30001, base_req.tablet_schema, 1, {{1, 1}},
+                UniqueId(11, 12), TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F));
+        _base_tablet = std::make_shared<CloudTablet>(_engine, base_meta);
+        _base_schema = _base_tablet->tablet_schema();
+
+        auto cl_tschema = testutil::create_changelog_tablet_schema(base_req.tablet_schema, 102);
+        TabletMetaSharedPtr cl_meta(new TabletMeta(
+                1001, 2, 20011, 20012, 102, 30001, cl_tschema, 1, {{1, 1}}, UniqueId(13, 14),
+                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F));
+        _changelog_tablet = std::make_shared<CloudTablet>(_engine, cl_meta);
+        _changelog_schema = _changelog_tablet->tablet_schema();
+
+        _column_mappings = std::make_shared<PChangelogWriteColumnMappings>(
+                testutil::create_changelog_mapping(*_base_schema, *_changelog_schema, false));
+    }
+
+    RowsetSharedPtr create_rowset(int64_t tablet_id, TabletSchemaSPtr schema, Version version,
+                                  bool is_changelog = false) {
+        auto rs_meta = std::make_shared<RowsetMeta>();
+        rs_meta->set_rowset_type(BETA_ROWSET);
+        rs_meta->set_tablet_id(tablet_id);
+        rs_meta->set_version(version);
+        rs_meta->set_rowset_id(_engine.next_rowset_id());
+        rs_meta->set_num_segments(1);
+        rs_meta->set_tablet_schema(schema);
+        if (is_changelog) {
+            rs_meta->mark_changelog();
+        }
+        RowsetSharedPtr rowset;
+        Status st = RowsetFactory::create_rowset(schema, "", rs_meta, &rowset);
+        EXPECT_TRUE(st.ok()) << st;
+        return rowset;
+    }
+
+protected:
+    CloudStorageEngine _engine;
+    TabletSchemaSPtr _base_schema;
+    TabletSchemaSPtr _changelog_schema;
+    std::shared_ptr<CloudTablet> _base_tablet;
+    std::shared_ptr<CloudTablet> _changelog_tablet;
+    std::shared_ptr<PChangelogWriteColumnMappings> _column_mappings;
+};
+
+TEST_F(CloudEngineCalcDeleteBitmapTaskTest, RetryFastPathUploadsChangelogAndBaseDeleteBitmap) {
+    test::set_config(config::delete_bitmap_store_write_version, 1);
+
+    constexpr int64_t kTxnId = 50001;
+    constexpr int64_t kVersion = 5;
+    constexpr int64_t kBaseCompactionCnt = 1;
+    constexpr int64_t kCumuCompactionCnt = 2;
+    constexpr int64_t kCumuPoint = 3;
+
+    auto base_rs = create_rowset(_base_tablet->tablet_id(), _base_schema, Version(0, 1));
+    auto cl_rs = create_rowset(_changelog_tablet->tablet_id(), _changelog_schema, Version(0, 1),
+                               /*is_changelog=*/true);
+    ASSERT_NE(base_rs, nullptr);
+    ASSERT_NE(cl_rs, nullptr);
+
+    auto base_dbm = std::make_shared<DeleteBitmap>(_base_tablet->tablet_id());
+    base_dbm->add({base_rs->rowset_id(), 0, DeleteBitmap::TEMP_VERSION_COMMON}, 7);
+    base_dbm->add({base_rs->rowset_id(), DeleteBitmap::INVALID_SEGMENT_ID, 0}, 99);
+
+    auto cl_dbm = std::make_shared<DeleteBitmap>(_changelog_tablet->tablet_id());
+    cl_dbm->add({cl_rs->rowset_id(), 0, kVersion}, 7);
+    cl_dbm->add({cl_rs->rowset_id(), 0, kVersion}, 11);
+
+    ChangelogTxnInfo attach_changelog;
+    attach_changelog.tablet = _changelog_tablet;
+    attach_changelog.rowset = cl_rs;
+    attach_changelog.delete_bitmap = cl_dbm;
+    attach_changelog.column_mappings = _column_mappings;
+
+    RowsetIdUnorderedSet rowset_ids;
+    TxnPublishInfo publish_info {.publish_version = kVersion,
+                                 .base_compaction_cnt = kBaseCompactionCnt,
+                                 .cumulative_compaction_cnt = kCumuCompactionCnt,
+                                 .cumulative_point = kCumuPoint};
+    _engine.txn_delete_bitmap_cache().set_tablet_txn_info(kTxnId, _base_tablet->tablet_id(),
+                                                          base_dbm, rowset_ids, base_rs, 3600,
+                                                          nullptr, attach_changelog);
+    ASSERT_TRUE(_engine.txn_delete_bitmap_cache()
+                        .update_tablet_txn_info(kTxnId, _base_tablet->tablet_id(), base_dbm,
+                                                rowset_ids, PublishStatus::SUCCEED, publish_info)
+                        .ok());
+
+    std::vector<cloud::UpdateDeleteBitmapRequest> captured_reqs;
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "CloudMetaMgr::update_delete_bitmap.before_rpc",
+            [&](auto&& args) {
+                auto* req = try_any_cast<cloud::UpdateDeleteBitmapRequest*>(args[0]);
+                captured_reqs.push_back(*req);
+                auto* ret = try_any_cast<std::pair<Status, bool>*>(args.back());
+                ret->first = Status::OK();
+                ret->second = true;
+            },
+            &guard);
+    Defer disable_sp {[&] { sp->disable_processing(); }};
+
+    CloudTabletCalcDeleteBitmapTask task(_engine, _base_tablet->tablet_id(), kTxnId, kVersion, {});
+    task.set_compaction_stats(kBaseCompactionCnt, kCumuCompactionCnt, kCumuPoint);
+    Status st = task._handle_rowset(_base_tablet, kVersion);
+    ASSERT_TRUE(st.ok()) << st;
+
+    ASSERT_EQ(captured_reqs.size(), 2);
+
+    // First upload is the changelog tablet pending delete bitmap.
+    const auto& cl_req = captured_reqs[0];
+    EXPECT_EQ(cl_req.tablet_id(), _changelog_tablet->tablet_id());
+    EXPECT_EQ(cl_req.txn_id(), kTxnId);
+    EXPECT_EQ(cl_req.lock_id(), kTxnId);
+    EXPECT_EQ(cl_req.next_visible_version(), kVersion);
+    ASSERT_EQ(cl_req.rowset_ids_size(), 1);
+    EXPECT_EQ(cl_req.rowset_ids(0), cl_rs->rowset_id().to_string());
+    EXPECT_EQ(cl_req.segment_ids(0), 0);
+    EXPECT_EQ(cl_req.versions(0), kVersion);
+    auto cl_bitmap = roaring::Roaring::read(cl_req.segment_delete_bitmaps(0).data());
+    EXPECT_EQ(cl_bitmap.cardinality(), 2);
+    EXPECT_TRUE(cl_bitmap.contains(7));
+    EXPECT_TRUE(cl_bitmap.contains(11));
+
+    // Second upload is the base tablet pending delete bitmap (sentinel mark skipped).
+    const auto& base_req = captured_reqs[1];
+    EXPECT_EQ(base_req.tablet_id(), _base_tablet->tablet_id());
+    EXPECT_EQ(base_req.txn_id(), kTxnId);
+    EXPECT_EQ(base_req.lock_id(), kTxnId);
+    EXPECT_EQ(base_req.next_visible_version(), kVersion);
+    ASSERT_EQ(base_req.rowset_ids_size(), 1);
+    EXPECT_EQ(base_req.rowset_ids(0), base_rs->rowset_id().to_string());
+    EXPECT_EQ(base_req.segment_ids(0), 0);
+    EXPECT_EQ(base_req.versions(0), kVersion);
+    auto base_bitmap = roaring::Roaring::read(base_req.segment_delete_bitmaps(0).data());
+    EXPECT_EQ(base_bitmap.cardinality(), 1);
+    EXPECT_TRUE(base_bitmap.contains(7));
+}
+
+TEST_F(CloudEngineCalcDeleteBitmapTaskTest, RetryFastPathPropagatesChangelogSaveError) {
+    test::set_config(config::delete_bitmap_store_write_version, 1);
+
+    constexpr int64_t kTxnId = 50002;
+    constexpr int64_t kVersion = 6;
+    constexpr int64_t kBaseCompactionCnt = 1;
+    constexpr int64_t kCumuCompactionCnt = 2;
+    constexpr int64_t kCumuPoint = 3;
+
+    auto base_rs = create_rowset(_base_tablet->tablet_id(), _base_schema, Version(0, 1));
+    auto cl_rs = create_rowset(_changelog_tablet->tablet_id(), _changelog_schema, Version(0, 1),
+                               /*is_changelog=*/true);
+    auto base_dbm = std::make_shared<DeleteBitmap>(_base_tablet->tablet_id());
+    auto cl_dbm = std::make_shared<DeleteBitmap>(_changelog_tablet->tablet_id());
+    cl_dbm->add({cl_rs->rowset_id(), 0, kVersion}, 3);
+
+    ChangelogTxnInfo attach_changelog;
+    attach_changelog.tablet = _changelog_tablet;
+    attach_changelog.rowset = cl_rs;
+    attach_changelog.delete_bitmap = cl_dbm;
+    attach_changelog.column_mappings = _column_mappings;
+
+    RowsetIdUnorderedSet rowset_ids;
+    TxnPublishInfo publish_info {.publish_version = kVersion,
+                                 .base_compaction_cnt = kBaseCompactionCnt,
+                                 .cumulative_compaction_cnt = kCumuCompactionCnt,
+                                 .cumulative_point = kCumuPoint};
+    _engine.txn_delete_bitmap_cache().set_tablet_txn_info(kTxnId, _base_tablet->tablet_id(),
+                                                          base_dbm, rowset_ids, base_rs, 3600,
+                                                          nullptr, attach_changelog);
+    ASSERT_TRUE(_engine.txn_delete_bitmap_cache()
+                        .update_tablet_txn_info(kTxnId, _base_tablet->tablet_id(), base_dbm,
+                                                rowset_ids, PublishStatus::SUCCEED, publish_info)
+                        .ok());
+
+    std::vector<int64_t> called_tablet_ids;
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "CloudMetaMgr::update_delete_bitmap.before_rpc",
+            [&](auto&& args) {
+                auto* req = try_any_cast<cloud::UpdateDeleteBitmapRequest*>(args[0]);
+                called_tablet_ids.push_back(req->tablet_id());
+                auto* ret = try_any_cast<std::pair<Status, bool>*>(args.back());
+                ret->first = Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR>(
+                        "injected changelog lock error");
+                ret->second = true;
+            },
+            &guard);
+    Defer disable_sp {[&] { sp->disable_processing(); }};
+
+    CloudTabletCalcDeleteBitmapTask task(_engine, _base_tablet->tablet_id(), kTxnId, kVersion, {});
+    task.set_compaction_stats(kBaseCompactionCnt, kCumuCompactionCnt, kCumuPoint);
+    Status st = task._handle_rowset(_base_tablet, kVersion);
+    EXPECT_TRUE(st.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>()) << st;
+    ASSERT_EQ(called_tablet_ids.size(), 1);
+    EXPECT_EQ(called_tablet_ids[0], _changelog_tablet->tablet_id());
+}
+
+TEST_F(CloudEngineCalcDeleteBitmapTaskTest, RetryFastPathWithoutChangelogUploadsOnlyBase) {
+    test::set_config(config::delete_bitmap_store_write_version, 1);
+
+    constexpr int64_t kTxnId = 50003;
+    constexpr int64_t kVersion = 7;
+    constexpr int64_t kBaseCompactionCnt = 1;
+    constexpr int64_t kCumuCompactionCnt = 2;
+    constexpr int64_t kCumuPoint = 3;
+
+    auto base_rs = create_rowset(_base_tablet->tablet_id(), _base_schema, Version(0, 1));
+    auto base_dbm = std::make_shared<DeleteBitmap>(_base_tablet->tablet_id());
+    base_dbm->add({base_rs->rowset_id(), 0, DeleteBitmap::TEMP_VERSION_COMMON}, 5);
+
+    RowsetIdUnorderedSet rowset_ids;
+    TxnPublishInfo publish_info {.publish_version = kVersion,
+                                 .base_compaction_cnt = kBaseCompactionCnt,
+                                 .cumulative_compaction_cnt = kCumuCompactionCnt,
+                                 .cumulative_point = kCumuPoint};
+    _engine.txn_delete_bitmap_cache().set_tablet_txn_info(
+            kTxnId, _base_tablet->tablet_id(), base_dbm, rowset_ids, base_rs, 3600, nullptr);
+    ASSERT_TRUE(_engine.txn_delete_bitmap_cache()
+                        .update_tablet_txn_info(kTxnId, _base_tablet->tablet_id(), base_dbm,
+                                                rowset_ids, PublishStatus::SUCCEED, publish_info)
+                        .ok());
+
+    std::vector<int64_t> called_tablet_ids;
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "CloudMetaMgr::update_delete_bitmap.before_rpc",
+            [&](auto&& args) {
+                auto* req = try_any_cast<cloud::UpdateDeleteBitmapRequest*>(args[0]);
+                called_tablet_ids.push_back(req->tablet_id());
+                auto* ret = try_any_cast<std::pair<Status, bool>*>(args.back());
+                ret->first = Status::OK();
+                ret->second = true;
+            },
+            &guard);
+    Defer disable_sp {[&] { sp->disable_processing(); }};
+
+    CloudTabletCalcDeleteBitmapTask task(_engine, _base_tablet->tablet_id(), kTxnId, kVersion, {});
+    task.set_compaction_stats(kBaseCompactionCnt, kCumuCompactionCnt, kCumuPoint);
+    Status st = task._handle_rowset(_base_tablet, kVersion);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_EQ(called_tablet_ids.size(), 1);
+    EXPECT_EQ(called_tablet_ids[0], _base_tablet->tablet_id());
 }
 
 } // namespace doris

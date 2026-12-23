@@ -400,6 +400,15 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
         int64_t lock_id = txn_info.is_txn_load ? txn_info.lock_id : -1;
         int64_t next_visible_version =
                 txn_info.is_txn_load ? txn_info.next_visible_version : version;
+        if (txn_info.attach_changelog.rowset != nullptr) {
+            DORIS_CHECK(txn_info.attach_changelog.tablet != nullptr);
+            DORIS_CHECK(txn_info.attach_changelog.delete_bitmap != nullptr);
+            auto* changelog_tablet =
+                    static_cast<CloudTablet*>(txn_info.attach_changelog.tablet.get());
+            RETURN_IF_ERROR(changelog_tablet->save_delete_bitmap_to_ms(
+                    version, transaction_id, txn_info.attach_changelog.delete_bitmap, lock_id,
+                    next_visible_version, txn_info.attach_changelog.rowset));
+        }
         RETURN_IF_ERROR(tablet->save_delete_bitmap_to_ms(version, transaction_id, delete_bitmap,
                                                          lock_id, next_visible_version, rowset));
 
