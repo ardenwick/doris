@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <event2/http.h>
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/cloud.pb.h>
 #include <gen_cpp/olap_file.pb.h>
@@ -32,6 +33,7 @@
 
 #include "cloud/cloud_base_compaction.h"
 #include "cloud/cloud_cluster_info.h"
+#include "cloud/cloud_compaction_action.h"
 #include "cloud/cloud_cumulative_compaction.h"
 #include "cloud/cloud_rowset_builder.h"
 #include "cloud/cloud_storage_engine.h"
@@ -43,6 +45,7 @@
 #include "cpp/sync_point.h"
 #include "io/fs/obj_storage_file_system.h"
 #include "json2pb/json_to_pb.h"
+#include "service/http/http_request.h"
 #include "storage/changelog.h"
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
 #include "storage/olap_common.h"
@@ -2136,5 +2139,65 @@ TEST_F(CloudCompactionTest, zombie_tablet_excluded_from_score_and_candidates) {
     ASSERT_EQ(score_stats.max_score, 3);
     ASSERT_EQ(tablets.size(), 1);
     ASSERT_EQ(tablets[0]->tablet_id(), 20001);
+}
+
+TEST_F(CloudCompactionTest, submit_compaction_task_rejects_mismatched_changelog_role) {
+    auto changelog_meta = std::make_shared<TabletMeta>(*_tablet_meta);
+    changelog_meta->_tablet_id = 30001;
+    changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    auto changelog_tablet = std::make_shared<CloudTablet>(_engine, changelog_meta);
+
+    EXPECT_TRUE(_engine.submit_compaction_task(changelog_tablet, CompactionType::BASE_COMPACTION, 1)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    EXPECT_TRUE(_engine.submit_compaction_task(changelog_tablet, CompactionType::FULL_COMPACTION, 1)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    EXPECT_TRUE(_engine.submit_compaction_task(changelog_tablet,
+                                               CompactionType::CUMULATIVE_COMPACTION, 1)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+
+    auto normal_meta = std::make_shared<TabletMeta>(*_tablet_meta);
+    normal_meta->_tablet_id = 30002;
+    normal_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_DATA);
+    auto normal_tablet = std::make_shared<CloudTablet>(_engine, normal_meta);
+
+    EXPECT_TRUE(
+            _engine.submit_compaction_task(normal_tablet, CompactionType::CHANGELOG_COMPACTION, 1)
+                    .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+}
+
+TEST_F(CloudCompactionTest, cloud_compaction_action_guards_changelog_tablet) {
+    auto changelog_meta = std::make_shared<TabletMeta>(*_tablet_meta);
+    changelog_meta->_tablet_id = 30003;
+    changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    auto changelog_tablet = std::make_shared<CloudTablet>(_engine, changelog_meta);
+    _engine.tablet_mgr().put_tablet_for_UT(changelog_tablet);
+
+    evhttp_request* evhttp_req = evhttp_request_new(nullptr, nullptr);
+    Defer free_req([&]() { evhttp_request_free(evhttp_req); });
+
+    CloudCompactionAction action(CompactionActionType::RUN_COMPACTION, nullptr, _engine,
+                                 TPrivilegeHier::GLOBAL, TPrivilegeType::ADMIN);
+
+    for (const auto& compact_type : {PARAM_COMPACTION_BASE, PARAM_COMPACTION_FULL}) {
+        HttpRequest req(evhttp_req);
+        req._params[TABLET_ID_KEY] = "30003";
+        req._params[PARAM_COMPACTION_TYPE] = compact_type;
+        std::string json_result;
+        Status st = action._handle_run_compaction(&req, &json_result);
+        EXPECT_TRUE(st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>())
+                << "compact_type=" << compact_type << ", st=" << st;
+    }
+    EXPECT_EQ(changelog_tablet->last_base_compaction_schedule_time(), 0);
+    EXPECT_EQ(changelog_tablet->last_full_compaction_schedule_time(), 0);
+
+    // Manual cumulative compaction on a changelog tablet should route to CHANGELOG_COMPACTION
+    // rather than being rejected as NOT_SUPPORTED.
+    HttpRequest cumu_req(evhttp_req);
+    cumu_req._params[TABLET_ID_KEY] = "30003";
+    cumu_req._params[PARAM_COMPACTION_TYPE] = PARAM_COMPACTION_CUMULATIVE;
+    std::string json_result;
+    Status st = action._handle_run_compaction(&cumu_req, &json_result);
+    EXPECT_FALSE(st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << st;
+    EXPECT_GT(changelog_tablet->last_cumu_compaction_schedule_time(), 0);
 }
 } // namespace doris

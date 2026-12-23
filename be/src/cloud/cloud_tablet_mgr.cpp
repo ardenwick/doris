@@ -244,10 +244,11 @@ Result<std::shared_ptr<CloudTablet>> CloudTabletMgr::get_tablet(int64_t tablet_i
                     tablet_id, {tablet_meta->ttl_seconds(), tablet_meta->creation_time()});
 
             auto tablet = std::make_shared<CloudTablet>(_engine, std::move(tablet_meta));
-            // MUST sync stats to let compaction scheduler work correctly
+            // MUST sync stats to let compaction scheduler work correctly.
+            // Changelog tablets must never skip delete bitmap sync when loaded into cache.
             SyncOptions options;
             options.warmup_delta_data = warmup_data;
-            options.sync_delete_bitmap = sync_delete_bitmap;
+            options.sync_delete_bitmap = sync_delete_bitmap || tablet->is_changelog_tablet();
             st = _engine.meta_mgr().sync_tablet_rowsets(tablet.get(), options, sync_stats);
             if (!st.ok()) {
                 LOG(WARNING) << "failed to sync tablet " << tablet_id << ": " << st;

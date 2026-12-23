@@ -165,23 +165,29 @@ Status CloudCompactionAction::_handle_run_compaction(HttpRequest* req, std::stri
         return Status::NotFound("Tablet not found. tablet_id={}", tablet_id);
     }
 
-    if (compaction_type == PARAM_COMPACTION_BASE) {
+    CompactionType type;
+    if (tablet->is_changelog_tablet()) {
+        if (compaction_type != PARAM_COMPACTION_CUMULATIVE) {
+            return Status::NotSupported("Changelog tablet {} does not support {} compaction",
+                                        tablet_id, compaction_type);
+        }
+        type = CompactionType::CHANGELOG_COMPACTION;
+        tablet->set_last_cumu_compaction_schedule_time(UnixMillis());
+    } else if (compaction_type == PARAM_COMPACTION_BASE) {
+        type = CompactionType::BASE_COMPACTION;
         tablet->set_last_base_compaction_schedule_time(UnixMillis());
     } else if (compaction_type == PARAM_COMPACTION_CUMULATIVE) {
+        type = CompactionType::CUMULATIVE_COMPACTION;
         tablet->set_last_cumu_compaction_schedule_time(UnixMillis());
-    } else if (compaction_type == PARAM_COMPACTION_FULL) {
+    } else {
+        type = CompactionType::FULL_COMPACTION;
         tablet->set_last_full_compaction_schedule_time(UnixMillis());
     }
 
     LOG(INFO) << "manual submit compaction task, tablet id: " << tablet_id
               << " table id: " << table_id;
     // 3. submit compaction task (trigger_method=1 for MANUAL)
-    RETURN_IF_ERROR(_engine.submit_compaction_task(
-            tablet,
-            compaction_type == PARAM_COMPACTION_BASE         ? CompactionType::BASE_COMPACTION
-            : compaction_type == PARAM_COMPACTION_CUMULATIVE ? CompactionType::CUMULATIVE_COMPACTION
-                                                             : CompactionType::FULL_COMPACTION,
-            /*trigger_method=*/1));
+    RETURN_IF_ERROR(_engine.submit_compaction_task(tablet, type, /*trigger_method=*/1));
 
     LOG(INFO) << "Manual compaction task is successfully triggered, tablet id: " << tablet_id
               << " table id: " << table_id;

@@ -1414,6 +1414,15 @@ Status CloudStorageEngine::submit_compaction_task(const CloudTabletSPtr& tablet,
            compaction_type == CompactionType::BASE_COMPACTION ||
            compaction_type == CompactionType::CHANGELOG_COMPACTION ||
            compaction_type == CompactionType::FULL_COMPACTION);
+    if (tablet->is_changelog_tablet() && compaction_type != CompactionType::CHANGELOG_COMPACTION) {
+        return Status::NotSupported(
+                "Changelog tablet {} only supports changelog compaction, not {}",
+                tablet->tablet_id(), static_cast<int>(compaction_type));
+    }
+    if (!tablet->is_changelog_tablet() && compaction_type == CompactionType::CHANGELOG_COMPACTION) {
+        return Status::NotSupported("Non-changelog tablet {} does not support changelog compaction",
+                                    tablet->tablet_id());
+    }
     switch (compaction_type) {
     case CompactionType::BASE_COMPACTION:
         RETURN_IF_ERROR(_submit_base_compaction_task(tablet, trigger_method));

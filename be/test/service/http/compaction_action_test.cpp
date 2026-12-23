@@ -26,6 +26,9 @@
 #include "storage/olap_define.h"
 #include "storage/options.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/tablet.h"
+#include "storage/tablet/tablet_manager.h"
+#include "storage/tablet/tablet_meta.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -245,6 +248,75 @@ TEST_F(CompactionActionTest, RunStatusCompactionTabletNotFound) {
     std::string json_result;
     Status st = action._handle_run_status_compaction(&req, &json_result);
     EXPECT_FALSE(st.ok());
+}
+
+// ==================== changelog tablet rejection tests ====================
+
+TEST_F(CompactionActionTest, RunBaseAndFullCompactionRejectedForChangelogTablet) {
+    constexpr int64_t kTableId = 50001;
+    constexpr int64_t kTabletId = 50002;
+    TabletMetaSharedPtr meta(new TabletMeta(kTableId, 1, kTabletId, 0, 1, 1, TTabletSchema(), 1,
+                                            {{1, 1}}, UniqueId::gen_uid(),
+                                            TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F));
+    meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    auto tablet = std::make_shared<Tablet>(*_storage_engine, meta, nullptr);
+    _storage_engine->tablet_manager()->_get_tablet_map(kTabletId)[kTabletId] = tablet;
+
+    auto action = _make_run_action();
+
+    for (const auto& compact_type : {PARAM_COMPACTION_BASE, PARAM_COMPACTION_FULL}) {
+        HttpRequest req(_evhttp_req);
+        req._params[TABLET_ID_KEY] = std::to_string(kTabletId);
+        req._params[PARAM_COMPACTION_TYPE] = compact_type;
+
+        std::string json_result;
+        Status st = action._handle_run_compaction(&req, &json_result);
+        EXPECT_TRUE(st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>())
+                << "compact_type=" << compact_type << ", st=" << st;
+    }
+
+    // Batch full compaction by table_id must skip changelog tablets.
+    HttpRequest table_req(_evhttp_req);
+    table_req._params[TABLE_ID_KEY] = std::to_string(kTableId);
+    table_req._params[PARAM_COMPACTION_TYPE] = PARAM_COMPACTION_FULL;
+    std::string json_result;
+    Status st = action._handle_run_compaction(&table_req, &json_result);
+    EXPECT_TRUE(st.ok()) << st;
+    EXPECT_EQ(tablet->last_full_compaction_schedule_time(), 0);
+}
+
+TEST_F(CompactionActionTest, SubmitCompactionTaskRejectsMismatchedChangelogRole) {
+    TabletMetaSharedPtr changelog_meta(new TabletMeta(
+            50011, 1, 50012, 0, 1, 1, TTabletSchema(), 1, {{1, 1}}, UniqueId::gen_uid(),
+            TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F));
+    changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    auto changelog_tablet = std::make_shared<Tablet>(*_storage_engine, changelog_meta, nullptr);
+
+    EXPECT_TRUE(_storage_engine
+                        ->_submit_compaction_task(changelog_tablet, CompactionType::BASE_COMPACTION,
+                                                  false, TriggerMethod::MANUAL)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    EXPECT_TRUE(_storage_engine
+                        ->_submit_compaction_task(changelog_tablet, CompactionType::FULL_COMPACTION,
+                                                  false, TriggerMethod::MANUAL)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    EXPECT_TRUE(_storage_engine
+                        ->_submit_compaction_task(changelog_tablet,
+                                                  CompactionType::CUMULATIVE_COMPACTION, false,
+                                                  TriggerMethod::MANUAL)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+
+    TabletMetaSharedPtr normal_meta(new TabletMeta(
+            50011, 1, 50013, 0, 1, 1, TTabletSchema(), 1, {{1, 1}}, UniqueId::gen_uid(),
+            TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F));
+    normal_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_DATA);
+    auto normal_tablet = std::make_shared<Tablet>(*_storage_engine, normal_meta, nullptr);
+
+    EXPECT_TRUE(_storage_engine
+                        ->_submit_compaction_task(normal_tablet,
+                                                  CompactionType::CHANGELOG_COMPACTION, false,
+                                                  TriggerMethod::MANUAL)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
 }
 
 } // namespace doris

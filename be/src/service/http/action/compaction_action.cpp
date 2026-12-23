@@ -153,8 +153,10 @@ Status CompactionAction::_handle_run_compaction(HttpRequest* req, std::string* j
     }
 
     if (tablet_id == 0 && table_id != 0) {
-        std::vector<TabletSharedPtr> tablet_vec = _engine.tablet_manager()->get_all_tablet(
-                [table_id](Tablet* tablet) -> bool { return tablet->get_table_id() == table_id; });
+        std::vector<TabletSharedPtr> tablet_vec =
+                _engine.tablet_manager()->get_all_tablet([table_id](Tablet* tablet) -> bool {
+                    return tablet->get_table_id() == table_id && !tablet->is_changelog_tablet();
+                });
         for (const auto& tablet : tablet_vec) {
             tablet->set_last_full_compaction_schedule_time(UnixMillis());
             RETURN_IF_ERROR(_engine.submit_compaction_task(tablet, CompactionType::FULL_COMPACTION,
@@ -167,9 +169,16 @@ Status CompactionAction::_handle_run_compaction(HttpRequest* req, std::string* j
             return Status::NotFound("Tablet not found. tablet_id={}", tablet_id);
         }
 
+        if (tablet->is_changelog_tablet() && compaction_type != PARAM_COMPACTION_CUMULATIVE) {
+            return Status::NotSupported("Changelog tablet {} does not support {} compaction",
+                                        tablet_id, compaction_type);
+        }
+
         DBUG_EXECUTE_IF("CompactionAction._handle_run_compaction.submit_cumu_task", {
-            RETURN_IF_ERROR(_engine.submit_compaction_task(
-                    tablet, CompactionType::CUMULATIVE_COMPACTION, false));
+            auto submit_type = tablet->is_changelog_tablet()
+                                       ? CompactionType::CHANGELOG_COMPACTION
+                                       : CompactionType::CUMULATIVE_COMPACTION;
+            RETURN_IF_ERROR(_engine.submit_compaction_task(tablet, submit_type, false));
             LOG(INFO) << "Manual debug compaction task is successfully triggered";
             *json_result =
                     R"({"status": "Success", "msg": "debug compaction task is successfully triggered. Table id: )" +

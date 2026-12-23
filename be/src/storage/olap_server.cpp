@@ -1030,6 +1030,15 @@ void StorageEngine::_pop_tablet_from_submitted_compaction(TabletSharedPtr tablet
 Status StorageEngine::_submit_compaction_task(TabletSharedPtr tablet,
                                               CompactionType compaction_type, bool force,
                                               TriggerMethod trigger_method) {
+    if (tablet->is_changelog_tablet() && compaction_type != CompactionType::CHANGELOG_COMPACTION) {
+        return Status::NotSupported(
+                "Changelog tablet {} only supports changelog compaction, not {}",
+                tablet->tablet_id(), static_cast<int>(compaction_type));
+    }
+    if (!tablet->is_changelog_tablet() && compaction_type == CompactionType::CHANGELOG_COMPACTION) {
+        return Status::NotSupported("Non-changelog tablet {} does not support changelog compaction",
+                                    tablet->tablet_id());
+    }
     bool already_exist = _compaction_submit_registry.insert(tablet, compaction_type);
     if (already_exist) {
         return Status::AlreadyExist<false>(

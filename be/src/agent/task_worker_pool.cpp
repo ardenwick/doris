@@ -1700,6 +1700,11 @@ void submit_table_compaction_callback(StorageEngine& engine, const TAgentTaskReq
     }
 
     if (compaction_type == CompactionType::FULL_COMPACTION) {
+        if (tablet_ptr->is_changelog_tablet()) {
+            LOG(WARNING) << "changelog tablet does not support full compaction. tablet_id="
+                         << tablet_ptr->tablet_id();
+            return;
+        }
         // Full compaction goes through the dedicated threadpool path (align with
         // compaction_action.cpp _handle_run_compaction). `force=false` keeps the
         // admission under permit limiter, matching the HTTP API default.
@@ -1765,11 +1770,21 @@ void cloud_submit_table_compaction_callback(CloudStorageEngine& engine,
         return;
     }
 
+    if (tablet->is_changelog_tablet()) {
+        if (compaction_type != CompactionType::CUMULATIVE_COMPACTION) {
+            LOG(WARNING) << "changelog tablet does not support compaction type. tablet_id="
+                         << tablet->tablet_id() << ", type=" << compaction_req.type;
+            return;
+        }
+        compaction_type = CompactionType::CHANGELOG_COMPACTION;
+    }
+
     switch (compaction_type) {
     case CompactionType::BASE_COMPACTION:
         tablet->set_last_base_compaction_schedule_time(UnixMillis());
         break;
     case CompactionType::CUMULATIVE_COMPACTION:
+    case CompactionType::CHANGELOG_COMPACTION:
         tablet->set_last_cumu_compaction_schedule_time(UnixMillis());
         break;
     case CompactionType::FULL_COMPACTION:
