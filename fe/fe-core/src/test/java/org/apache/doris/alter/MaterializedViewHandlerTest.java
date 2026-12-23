@@ -58,6 +58,19 @@ public class MaterializedViewHandlerTest {
     }
 
     @Test
+    public void testRejectCreateMaterializedViewOnChangelogTable() {
+        CreateMaterializedViewCommand command = Mockito.mock(CreateMaterializedViewCommand.class);
+        Database db = Mockito.mock(Database.class);
+        OlapTable olapTable = Mockito.mock(OlapTable.class);
+        Mockito.when(olapTable.hasChangelog()).thenReturn(true);
+        Mockito.when(olapTable.getName()).thenReturn("changelog_table");
+
+        DdlException exception = Assertions.assertThrows(DdlException.class,
+                () -> new MaterializedViewHandler().processCreateMaterializedView(command, db, olapTable));
+        Assertions.assertTrue(exception.getMessage().contains("do not support tables with changelog"));
+    }
+
+    @Test
     public void testDifferentBaseTable() {
         CreateMaterializedViewCommand createMaterializedViewCommand = Mockito.mock(CreateMaterializedViewCommand.class);
         Database db = Mockito.mock(Database.class);

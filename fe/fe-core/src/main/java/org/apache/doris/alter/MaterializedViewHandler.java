@@ -197,6 +197,10 @@ public class MaterializedViewHandler extends AlterHandler {
             throw new DdlException(
                     "Synchronous materialized views do not support tables with row ttl: " + olapTable.getName());
         }
+        if (olapTable.hasChangelog()) {
+            throw new DdlException(
+                    "Synchronous materialized views do not support tables with changelog: " + olapTable.getName());
+        }
         // wait wal delete
         Env.getCurrentEnv().getGroupCommitManager().blockTable(olapTable.getId());
         Env.getCurrentEnv().getGroupCommitManager().waitWalFinished(olapTable.getId());
