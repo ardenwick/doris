@@ -20,11 +20,17 @@ package org.apache.doris.nereids.trees.plans;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.plans.commands.UpdateCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanPatternMatchSupported;
 import org.apache.doris.nereids.util.RelationUtil;
@@ -297,5 +303,79 @@ public class UpdateCommandTest extends TestWithFeService implements PlanPatternM
                                 )
                         )
                 );
+    }
+
+    @Test
+    public void testUpdateWithOnUpdateSequenceMapCol() throws Exception {
+        createTable("create table seq_on_update_table (\n"
+                + "    k int not null,\n"
+                + "    v varchar(32),\n"
+                + "    utime datetime default current_timestamp on update current_timestamp\n"
+                + ")\n"
+                + "unique key(k)\n"
+                + "distributed by hash(k) buckets 1\n"
+                + "properties(\n"
+                + "    \"replication_num\"=\"1\",\n"
+                + "    \"enable_unique_key_merge_on_write\"=\"true\",\n"
+                + "    \"function_column.sequence_col\"=\"utime\"\n"
+                + ")");
+
+        // 1. Implicit ON UPDATE CURRENT_TIMESTAMP on mapped sequence column must also update __DORIS_SEQUENCE_COL__
+        UpdateCommand implicitCmd = (UpdateCommand) new NereidsParser()
+                .parseSingle("update seq_on_update_table set v = 'v2' where k = 1");
+        LogicalPlan implicitPlan = implicitCmd.completeQueryPlan(connectContext, implicitCmd.getLogicalQuery());
+        Assertions.assertFalse(((UnboundTableSink<?>) implicitPlan).isPartialUpdate());
+        LogicalProject<?> unboundProject = (LogicalProject<?>) implicitPlan.child(0);
+        UnboundAlias utimeAlias = unboundProject.getProjects().stream()
+                .filter(e -> e instanceof UnboundAlias
+                        && ((UnboundAlias) e).getAlias().filter("utime"::equalsIgnoreCase).isPresent())
+                .map(UnboundAlias.class::cast)
+                .findFirst()
+                .orElseThrow();
+        UnboundAlias seqAlias = unboundProject.getProjects().stream()
+                .filter(e -> e instanceof UnboundAlias
+                        && ((UnboundAlias) e).getAlias().filter(Column.SEQUENCE_COL::equalsIgnoreCase).isPresent())
+                .map(UnboundAlias.class::cast)
+                .findFirst()
+                .orElseThrow();
+        Assertions.assertEquals(utimeAlias.child(), seqAlias.child());
+
+        Plan rewrittenImplicit = PlanChecker.from(connectContext, implicitPlan)
+                .analyze(implicitPlan)
+                .rewrite()
+                .getPlan();
+        LogicalOlapTableSink<?> sink = (LogicalOlapTableSink<?>) rewrittenImplicit;
+        LogicalProject<?> sinkProject = (LogicalProject<?>) sink.child();
+        Alias boundUtime = sinkProject.getProjects().stream()
+                .filter(e -> e instanceof Alias && "utime".equalsIgnoreCase(e.getName()))
+                .map(Alias.class::cast)
+                .findFirst()
+                .orElseThrow();
+        Alias boundSeq = sinkProject.getProjects().stream()
+                .filter(e -> e instanceof Alias && Column.SEQUENCE_COL.equalsIgnoreCase(e.getName()))
+                .map(Alias.class::cast)
+                .findFirst()
+                .orElseThrow();
+        Assertions.assertInstanceOf(DateTimeV2Literal.class, boundUtime.child());
+        Assertions.assertEquals(boundUtime.child(), boundSeq.child());
+
+        // 2. Explicit SET on mapped sequence column continues to sync __DORIS_SEQUENCE_COL__
+        UpdateCommand explicitCmd = (UpdateCommand) new NereidsParser()
+                .parseSingle("update seq_on_update_table set v = 'v3', utime = '2025-01-01 00:00:00' where k = 1");
+        LogicalPlan explicitPlan = explicitCmd.completeQueryPlan(connectContext, explicitCmd.getLogicalQuery());
+        Plan rewrittenExplicit = PlanChecker.from(connectContext, explicitPlan)
+                .analyze(explicitPlan)
+                .rewrite()
+                .getPlan();
+        LogicalProject<?> explicitProject = (LogicalProject<?>) ((LogicalOlapTableSink<?>) rewrittenExplicit).child();
+        NamedExpression explicitUtime = explicitProject.getProjects().stream()
+                .filter(e -> "utime".equalsIgnoreCase(e.getName()))
+                .findFirst()
+                .orElseThrow();
+        NamedExpression explicitSeq = explicitProject.getProjects().stream()
+                .filter(e -> Column.SEQUENCE_COL.equalsIgnoreCase(e.getName()))
+                .findFirst()
+                .orElseThrow();
+        Assertions.assertEquals(((Alias) explicitUtime).child(), ((Alias) explicitSeq).child());
     }
 }

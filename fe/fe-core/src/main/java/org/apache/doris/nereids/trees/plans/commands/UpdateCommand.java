@@ -154,12 +154,12 @@ public class UpdateCommand extends Command implements ForwardWithSync, Explainab
                         && !(column.isTtlColumn() && targetTable.isDirectRowTtl())) {
                     continue;
                 }
+                boolean isSequenceMapColumn = targetTable.hasSequenceCol()
+                        && targetTable.getSequenceMapCol() != null
+                        && column.getName().equalsIgnoreCase(targetTable.getSequenceMapCol());
                 if (colNameToExpression.containsKey(column.getName())) {
                     Expression expr = colNameToExpression.get(column.getName());
                     // when updating the sequence map column, the real sequence column need to set with the same value.
-                    boolean isSequenceMapColumn = targetTable.hasSequenceCol()
-                            && targetTable.getSequenceMapCol() != null
-                            && column.getName().equalsIgnoreCase(targetTable.getSequenceMapCol());
                     if (setExpr == null && isSequenceMapColumn) {
                         setExpr = expr;
                     }
@@ -171,9 +171,12 @@ public class UpdateCommand extends Command implements ForwardWithSync, Explainab
                     if (column.isSequenceColumn() && setExpr != null) {
                         selectItems.add(new UnboundAlias(setExpr, column.getName()));
                     } else if (column.hasOnUpdateDefaultValue()) {
-                        Expression defualtValueExpression =
+                        Expression defaultValueExpression =
                                 new NereidsParser().parseExpression(column.getOnUpdateDefaultValueSql());
-                        selectItems.add(new UnboundAlias(defualtValueExpression, column.getName()));
+                        if (setExpr == null && isSequenceMapColumn) {
+                            setExpr = defaultValueExpression;
+                        }
+                        selectItems.add(new UnboundAlias(defaultValueExpression, column.getName()));
                     } else {
                         selectItems.add(new UnboundSlot(tableName, column.getName()));
                     }
