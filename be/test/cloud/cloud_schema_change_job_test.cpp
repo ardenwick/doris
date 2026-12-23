@@ -18,25 +18,35 @@
 #include "cloud/cloud_schema_change_job.h"
 
 #include <gen_cpp/AgentService_types.h>
+#include <gen_cpp/Descriptors_types.h>
 #include <gen_cpp/cloud.pb.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
+#include "agent/be_exec_version_manager.h"
 #include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
 #include "cloud/cloud_tablet_mgr.h"
+#include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "io/fs/remote_file_system.h"
 #include "json2pb/json_to_pb.h"
+#include "runtime/exec_env.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
+#include "util/time.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -45,13 +55,19 @@ namespace {
 
 class LocalRemoteFileSystem final : public io::RemoteFileSystem {
 public:
-    explicit LocalRemoteFileSystem(std::string root_path)
-            : RemoteFileSystem(std::move(root_path), "cloud_schema_change_job_test_fs",
-                               io::FileSystemType::BROKER) {}
+    explicit LocalRemoteFileSystem(std::string root_path,
+                                   io::FileSystemType type = io::FileSystemType::BROKER)
+            : RemoteFileSystem(std::move(root_path), "cloud_schema_change_job_test_fs", type) {}
+
+    const std::vector<std::string>& created_files() const { return _created_files; }
 
 private:
     Status create_file_impl(const io::Path& file, io::FileWriterPtr* writer,
                             const io::FileWriterOptions* opts) override {
+        if (file.has_parent_path()) {
+            RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(file.parent_path()));
+        }
+        _created_files.push_back(file.native());
         return io::global_local_filesystem()->create_file(file, writer, opts);
     }
 
@@ -109,7 +125,57 @@ private:
                               const io::FileReaderOptions& opts) override {
         return io::global_local_filesystem()->open_file(file, reader, &opts);
     }
+
+    std::vector<std::string> _created_files;
 };
+
+TabletSchemaSPtr create_sc_test_schema(bool with_extra_col) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(1024);
+    schema_pb.set_compress_kind(COMPRESS_NONE);
+    schema_pb.set_next_column_unique_id(with_extra_col ? 4 : 3);
+
+    auto* k1 = schema_pb.add_column();
+    k1->set_unique_id(1);
+    k1->set_name("k1");
+    k1->set_type("INT");
+    k1->set_is_key(true);
+    k1->set_length(4);
+    k1->set_index_length(4);
+    k1->set_is_nullable(false);
+    k1->set_is_bf_column(false);
+    k1->set_aggregation("NONE");
+
+    auto* v = schema_pb.add_column();
+    v->set_unique_id(2);
+    v->set_name("v");
+    v->set_type("INT");
+    v->set_is_key(false);
+    v->set_length(4);
+    v->set_index_length(4);
+    v->set_is_nullable(false);
+    v->set_is_bf_column(false);
+    v->set_aggregation("NONE");
+
+    if (with_extra_col) {
+        auto* v2 = schema_pb.add_column();
+        v2->set_unique_id(3);
+        v2->set_name("v2");
+        v2->set_type("INT");
+        v2->set_is_key(false);
+        v2->set_length(4);
+        v2->set_index_length(4);
+        v2->set_is_nullable(true);
+        v2->set_is_bf_column(false);
+        v2->set_aggregation("NONE");
+    }
+
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(schema_pb);
+    return schema;
+}
 
 } // namespace
 
@@ -118,6 +184,7 @@ public:
     CloudSchemaChangeJobTest() : _engine(CloudStorageEngine(EngineOptions {})) {}
 
     void SetUp() override {
+        _origin_cluster_info = ExecEnv::GetInstance()->_cluster_info;
         _cluster_info = std::make_shared<CloudClusterInfo>();
         _cluster_info->_is_in_standby = false;
         ExecEnv::GetInstance()->_cluster_info = _cluster_info.get();
@@ -150,6 +217,7 @@ public:
         auto* sp = SyncPoint::get_instance();
         sp->disable_processing();
         sp->clear_all_call_backs();
+        ExecEnv::GetInstance()->_cluster_info = _origin_cluster_info;
     }
 
 protected:
@@ -173,6 +241,7 @@ protected:
     std::string _json_rowset_meta;
     CloudStorageEngine _engine;
     std::shared_ptr<CloudClusterInfo> _cluster_info;
+    ClusterInfo* _origin_cluster_info = nullptr;
 };
 
 // GTest assertion macros inflate cognitive complexity for this linear scenario.
@@ -678,6 +747,170 @@ TEST_F(CloudSchemaChangeJobTest, CrossV1CompactionAbortIdempotentReplay) {
     // Should treat idempotent replay as success → return SC_COMPACTION_CONFLICT (retryable)
     ASSERT_FALSE(status.ok());
     ASSERT_TRUE(status.is<ErrorCode::SC_COMPACTION_CONFLICT>()) << status.to_string();
+}
+
+DORIS_TEST_CONFIG(CloudSchemaChangeJobTest, ConvertHistoricalRowsetsDisablesPackedFile) {
+    config::cloud_unique_id = "test_cloud_unique_id";
+    config::enable_packed_file = true;
+    config::enable_file_cache = false;
+}
+
+TEST_F(CloudSchemaChangeJobTest, ConvertHistoricalRowsetsDisablesPackedFile) {
+    test::ScopedTempDirectory tmp_dir("cloud_sc_packed_file_test");
+    auto obj_fs = std::make_shared<LocalRemoteFileSystem>(tmp_dir.path().string(),
+                                                          io::FileSystemType::OBJECT_STORAGE);
+    _engine.set_latest_fs(obj_fs);
+
+    constexpr int64_t base_tablet_id = 70001;
+    constexpr int64_t new_tablet_id = 70002;
+    constexpr int kNumRows = 10;
+
+    auto base_schema = create_sc_test_schema(false);
+    auto new_schema = create_sc_test_schema(true);
+
+    auto base_meta = std::make_shared<TabletMeta>(base_schema);
+    base_meta->_tablet_id = base_tablet_id;
+    auto new_meta = std::make_shared<TabletMeta>(new_schema);
+    new_meta->_tablet_id = new_tablet_id;
+    new_meta->set_tablet_state(TABLET_NOTREADY);
+
+    auto base_tablet = std::make_shared<CloudTablet>(_engine, base_meta);
+    auto new_tablet = std::make_shared<CloudTablet>(_engine, new_meta);
+
+    // Write a non-empty historical rowset with txn_id = 0 to object storage.
+    RowsetWriterContext base_ctx;
+    base_ctx.txn_id = 0;
+    base_ctx.version = Version(2, 2);
+    base_ctx.rowset_state = VISIBLE;
+    base_ctx.segments_overlap = NONOVERLAPPING;
+    base_ctx.tablet_schema = base_schema;
+    base_ctx.newest_write_timestamp = UnixSeconds();
+    base_ctx.storage_resource = StorageResource {obj_fs};
+    base_ctx.allow_packed_file = false;
+    auto writer_result = base_tablet->create_rowset_writer(base_ctx, false);
+    ASSERT_TRUE(writer_result.has_value()) << writer_result.error();
+    auto writer = std::move(writer_result).value();
+
+    auto block = base_schema->create_storage_block();
+    auto columns = std::move(block).mutate_columns();
+    for (int32_t i = 0; i < kNumRows; ++i) {
+        int32_t v = i * 10;
+        columns[0]->insert_data(reinterpret_cast<const char*>(&i), sizeof(i));
+        columns[1]->insert_data(reinterpret_cast<const char*>(&v), sizeof(v));
+    }
+    block.set_columns(std::move(columns));
+    ASSERT_TRUE(writer->add_block(&block).ok());
+    ASSERT_TRUE(writer->flush().ok());
+    RowsetSharedPtr base_rowset;
+    ASSERT_TRUE(writer->build(base_rowset).ok());
+    ASSERT_EQ(base_rowset->txn_id(), 0);
+    ASSERT_EQ(base_rowset->num_rows(), kNumRows);
+
+    auto placeholder = create_rowset(new_schema, new_tablet_id, 0, 1, 7000201);
+    ASSERT_NE(placeholder, nullptr);
+
+    auto* sp = SyncPoint::get_instance();
+    sp->clear_all_call_backs();
+    sp->enable_processing();
+
+    sp->set_call_back("CloudMetaMgr::get_tablet_meta", [&](auto&& args) {
+        auto tablet_id = try_any_cast<int64_t>(args[0]);
+        auto* meta_ptr = try_any_cast<TabletMetaSharedPtr*>(args[1]);
+        if (tablet_id == base_tablet_id) {
+            *meta_ptr = base_tablet->tablet_meta();
+        } else if (tablet_id == new_tablet_id) {
+            *meta_ptr = new_tablet->tablet_meta();
+        }
+        try_any_cast_ret<Status>(args)->second = true;
+    });
+
+    sp->set_call_back("CloudMetaMgr::sync_tablet_rowsets", [&](auto&& outcome) {
+        auto* tablet = try_any_cast<CloudTablet*>(outcome[0]);
+        if (tablet->tablet_id() == base_tablet_id) {
+            std::unique_lock lock(tablet->get_header_lock());
+            if (!tablet->rowset_map().count(Version(2, 2))) {
+                tablet->add_rowsets({base_rowset}, false, lock, false);
+            }
+        } else if (tablet->tablet_id() == new_tablet_id) {
+            std::unique_lock lock(tablet->get_header_lock());
+            if (!tablet->rowset_map().count(Version(0, 1))) {
+                tablet->add_rowsets({placeholder}, false, lock, false);
+            }
+        }
+        auto* pairs = try_any_cast_ret<Status>(outcome);
+        pairs->second = true;
+        pairs->first = Status::OK();
+    });
+
+    sp->set_call_back("CloudMetaMgr::prepare_tablet_job", [](auto&& outcome) {
+        auto* pairs = try_any_cast_ret<Status>(outcome);
+        pairs->second = true;
+        pairs->first = Status::OK();
+
+        auto* resp = try_any_cast<cloud::StartTabletJobResponse*>(outcome[1]);
+        resp->mutable_status()->set_code(cloud::MetaServiceCode::OK);
+        resp->set_alter_version(2);
+    });
+
+    sp->set_call_back("CloudMetaMgr::prepare_rowset", [](auto&& outcome) {
+        auto* pairs = try_any_cast_ret<Status>(outcome);
+        pairs->second = true;
+        pairs->first = Status::OK();
+    });
+
+    sp->set_call_back("CloudMetaMgr::commit_rowset", [](auto&& outcome) {
+        auto* pairs = try_any_cast_ret<Status>(outcome);
+        pairs->second = true;
+        pairs->first = Status::OK();
+    });
+
+    sp->set_call_back("CloudMetaMgr::commit_tablet_job", [](auto&& outcome) {
+        auto* pairs = try_any_cast_ret<Status>(outcome);
+        pairs->second = true;
+        pairs->first = Status::OK();
+
+        auto* resp = try_any_cast<cloud::FinishTabletJobResponse*>(outcome[1]);
+        resp->mutable_status()->set_code(cloud::MetaServiceCode::OK);
+        auto* stats = resp->mutable_stats();
+        stats->set_num_rowsets(2);
+        stats->set_num_segments(1);
+        stats->set_num_rows(kNumRows);
+        stats->set_data_size(0);
+    });
+
+    TAlterTabletReqV2 request;
+    request.base_tablet_id = base_tablet_id;
+    request.new_tablet_id = new_tablet_id;
+    request.alter_version = 2;
+    request.__set_alter_tablet_type(TAlterTabletType::SCHEMA_CHANGE);
+    request.__set_be_exec_version(BeExecVersionManager::get_newest_version());
+    TTupleDescriptor t_tuple_desc;
+    t_tuple_desc.id = 0;
+    t_tuple_desc.byteSize = 0;
+    t_tuple_desc.numNullBytes = 0;
+    request.desc_tbl.tupleDescriptors.push_back(t_tuple_desc);
+
+    const size_t created_before = obj_fs->created_files().size();
+    CloudSchemaChangeJob sc_job(_engine, "test_sc_disables_packed_file", 9999999999);
+    auto status = sc_job.process_alter_tablet(request);
+
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(sc_job._output_rowsets.size(), 1);
+    const auto& output_rs = sc_job._output_rowsets[0];
+    ASSERT_EQ(output_rs->num_rows(), kNumRows);
+    ASSERT_TRUE(output_rs->rowset_meta()->_rowset_meta_pb.packed_slice_locations().empty());
+    ASSERT_GT(obj_fs->created_files().size(), created_before);
+    const std::string expected_prefix =
+            fmt::format("{}/data/{}/", tmp_dir.path().string(), new_tablet_id);
+    bool found_direct_segment = false;
+    for (size_t i = created_before; i < obj_fs->created_files().size(); ++i) {
+        if (obj_fs->created_files()[i].starts_with(expected_prefix) &&
+            obj_fs->created_files()[i].ends_with(".dat")) {
+            found_direct_segment = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(found_direct_segment);
 }
 
 } // namespace doris
