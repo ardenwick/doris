@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -84,7 +85,7 @@ public class DropTableStreamTest extends TestWithFeService {
 
     private TRow getStreamMetadataRow(String streamName) {
         List<TRow> rows = new ArrayList<>();
-        Env.getCurrentEnv().getTableStreamManager().fillTableStreamValuesMetadataResult(rows);
+        Env.getCurrentEnv().getTableStreamManager().fillTableStreamValuesMetadataResult(rows, UserIdentity.ROOT);
         return rows.stream()
                 .filter(row -> streamName.equals(row.getColumnValue().get(1).getStringVal()))
                 .findFirst()

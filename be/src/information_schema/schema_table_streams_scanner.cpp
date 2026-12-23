@@ -60,13 +60,21 @@ Status SchemaTableStreamsScanner::start(RuntimeState* state) {
     return Status::OK();
 }
 
-Status SchemaTableStreamsScanner::_get_table_streams_block_from_fe() {
-    TNetworkAddress master_addr = ExecEnv::GetInstance()->cluster_info()->master_fe_addr;
-
+TFetchSchemaTableDataRequest SchemaTableStreamsScanner::_build_fetch_request() const {
     TSchemaTableRequestParams schema_table_request_params;
+    if (_param->common_param->current_user_ident) {
+        schema_table_request_params.__set_current_user_ident(
+                *_param->common_param->current_user_ident);
+    }
     TFetchSchemaTableDataRequest request;
     request.__set_schema_table_name(TSchemaTableName::TABLE_STREAMS);
     request.__set_schema_table_params(schema_table_request_params);
+    return request;
+}
+
+Status SchemaTableStreamsScanner::_get_table_streams_block_from_fe() {
+    TNetworkAddress master_addr = ExecEnv::GetInstance()->cluster_info()->master_fe_addr;
+    TFetchSchemaTableDataRequest request = _build_fetch_request();
 
     TFetchSchemaTableDataResult result;
 

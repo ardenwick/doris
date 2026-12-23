@@ -22,6 +22,7 @@ import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -42,6 +43,21 @@ import java.util.List;
 public class StreamConsumptionMetadataGeneratorTest {
 
     @Test
+    public void testStreamMetadataRejectsMissingCurrentUserIdent() throws Exception {
+        TFetchSchemaTableDataRequest tableStreamsReq = new TFetchSchemaTableDataRequest()
+                .setSchemaTableName(TSchemaTableName.TABLE_STREAMS)
+                .setSchemaTableParams(new TSchemaTableRequestParams());
+        TFetchSchemaTableDataResult tableStreamsRes = MetadataGenerator.getSchemaTableData(tableStreamsReq);
+        Assertions.assertEquals(TStatusCode.INTERNAL_ERROR, tableStreamsRes.getStatus().getStatusCode());
+
+        TFetchSchemaTableDataRequest consumptionReq = new TFetchSchemaTableDataRequest()
+                .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
+                .setSchemaTableParams(new TSchemaTableRequestParams());
+        TFetchSchemaTableDataResult consumptionRes = MetadataGenerator.getSchemaTableData(consumptionReq);
+        Assertions.assertEquals(TStatusCode.INTERNAL_ERROR, consumptionRes.getStatus().getStatusCode());
+    }
+
+    @Test
     public void testNoConjunctsUseUnfilteredScanPath() throws Exception {
         Env env = Mockito.mock(Env.class);
         TableStreamManager manager = Mockito.mock(TableStreamManager.class);
@@ -50,15 +66,19 @@ public class StreamConsumptionMetadataGeneratorTest {
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
 
+            TSchemaTableRequestParams params = new TSchemaTableRequestParams();
+            params.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
             TFetchSchemaTableDataRequest request = new TFetchSchemaTableDataRequest()
                     .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
-                    .setSchemaTableParams(new TSchemaTableRequestParams());
+                    .setSchemaTableParams(params);
             TFetchSchemaTableDataResult result = MetadataGenerator.getSchemaTableData(request);
 
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
-            Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
+            Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(
+                    Mockito.anyList(), Mockito.eq(UserIdentity.ROOT));
             Mockito.verify(manager, Mockito.never()).fillStreamConsumptionValuesMetadataResult(
-                    Mockito.anyList(), Mockito.any(TableStreamManager.StreamConsumptionSelector.class));
+                    Mockito.anyList(), Mockito.any(UserIdentity.class),
+                    Mockito.any(TableStreamManager.StreamConsumptionSelector.class));
         }
     }
 
@@ -98,6 +118,7 @@ public class StreamConsumptionMetadataGeneratorTest {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
 
             TSchemaTableRequestParams params = new TSchemaTableRequestParams();
+            params.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
             params.setFrontendConjuncts(GsonUtils.GSON.toJson(conjuncts));
             TFetchSchemaTableDataResult result = MetadataGenerator.getSchemaTableData(
                     new TFetchSchemaTableDataRequest()
@@ -108,7 +129,7 @@ public class StreamConsumptionMetadataGeneratorTest {
             ArgumentCaptor<TableStreamManager.StreamConsumptionSelector> selectorCaptor =
                     ArgumentCaptor.forClass(TableStreamManager.StreamConsumptionSelector.class);
             Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(
-                    Mockito.anyList(), selectorCaptor.capture());
+                    Mockito.anyList(), Mockito.eq(UserIdentity.ROOT), selectorCaptor.capture());
             return selectorCaptor.getValue();
         }
     }

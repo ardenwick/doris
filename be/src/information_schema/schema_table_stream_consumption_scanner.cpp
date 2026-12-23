@@ -58,6 +58,10 @@ Status SchemaTableStreamConsumptionScanner::start(RuntimeState* state) {
 
 TFetchSchemaTableDataRequest SchemaTableStreamConsumptionScanner::_build_fetch_request() const {
     TSchemaTableRequestParams schema_table_request_params;
+    if (_param->common_param->current_user_ident) {
+        schema_table_request_params.__set_current_user_ident(
+                *_param->common_param->current_user_ident);
+    }
     if (_param->common_param->frontend_conjuncts) {
         schema_table_request_params.__set_frontend_conjuncts(
                 *_param->common_param->frontend_conjuncts);

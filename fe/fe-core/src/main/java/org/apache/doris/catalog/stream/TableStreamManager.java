@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -36,6 +37,8 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.TableStreamCleanupInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
@@ -358,7 +361,14 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         return copiedMap;
     }
 
-    public void fillTableStreamValuesMetadataResult(List<TRow> dataBatch) {
+    private boolean hasShowStreamPriv(UserIdentity currentUserIdentity, String dbName, String streamName) {
+        return Env.getCurrentEnv().getAccessManager().checkTblPriv(
+                currentUserIdentity, InternalCatalog.INTERNAL_CATALOG_NAME, dbName, streamName,
+                PrivPredicate.SHOW);
+    }
+
+    public void fillTableStreamValuesMetadataResult(List<TRow> dataBatch, UserIdentity currentUserIdentity) {
+        Preconditions.checkNotNull(currentUserIdentity, "currentUserIdentity is null");
         for (Map.Entry<Long, Set<Long>> entry : copyDbStreamMap().entrySet()) {
             Optional<Database> db = Env.getCurrentInternalCatalog().getDb(entry.getKey());
             if (db.isPresent()) {
@@ -375,6 +385,9 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                         continue;
                     }
                     BaseTableStream stream = (BaseTableStream) table.get();
+                    if (!hasShowStreamPriv(currentUserIdentity, db.get().getFullName(), stream.getName())) {
+                        continue;
+                    }
                     if (stream.readLockIfExist()) {
                         try {
                             TRow trow = new TRow();
@@ -430,25 +443,27 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         }
     }
 
-    public void fillStreamConsumptionValuesMetadataResult(List<TRow> dataBatch) throws UserException {
+    public void fillStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
+            UserIdentity currentUserIdentity) throws UserException {
         if (Config.isCloudMode()) {
-            fillCloudStreamConsumptionValuesMetadataResult(dataBatch, null);
+            fillCloudStreamConsumptionValuesMetadataResult(dataBatch, currentUserIdentity, null);
             return;
         }
-        fillLocalStreamConsumptionValuesMetadataResult(dataBatch, null);
+        fillLocalStreamConsumptionValuesMetadataResult(dataBatch, currentUserIdentity, null);
     }
 
     public void fillStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
-            StreamConsumptionSelector selector) throws UserException {
+            UserIdentity currentUserIdentity, StreamConsumptionSelector selector) throws UserException {
         if (Config.isCloudMode()) {
-            fillCloudStreamConsumptionValuesMetadataResult(dataBatch, selector);
+            fillCloudStreamConsumptionValuesMetadataResult(dataBatch, currentUserIdentity, selector);
             return;
         }
-        fillLocalStreamConsumptionValuesMetadataResult(dataBatch, selector);
+        fillLocalStreamConsumptionValuesMetadataResult(dataBatch, currentUserIdentity, selector);
     }
 
     private void fillLocalStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
-            StreamConsumptionSelector selector) {
+            UserIdentity currentUserIdentity, StreamConsumptionSelector selector) {
+        Preconditions.checkNotNull(currentUserIdentity, "currentUserIdentity is null");
         // Resolve registered streams and apply stream-level predicates before taking metadata locks.
         for (Map.Entry<Long, Set<Long>> entry : copyDbStreamMap().entrySet()) {
             Optional<Database> db = Env.getCurrentInternalCatalog().getDb(entry.getKey());
@@ -466,6 +481,9 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     String dbName = db.get().getFullName();
                     String streamName = stream.getName();
                     long streamId = stream.getId();
+                    if (!hasShowStreamPriv(currentUserIdentity, dbName, streamName)) {
+                        continue;
+                    }
                     if (selector != null && !selector.test(dbName, streamName, streamId, null)) {
                         continue;
                     }
@@ -495,7 +513,8 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
     }
 
     private void fillCloudStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
-            StreamConsumptionSelector selector) throws UserException {
+            UserIdentity currentUserIdentity, StreamConsumptionSelector selector) throws UserException {
+        Preconditions.checkNotNull(currentUserIdentity, "currentUserIdentity is null");
         Map<Cloud.TableStreamIdentityPB, CloudStreamConsumptionSnapshot> snapshots = new LinkedHashMap<>();
         // Resolve registered streams and apply stream-level predicates before taking metadata locks.
         for (Map.Entry<Long, Set<Long>> entry : copyDbStreamMap().entrySet()) {
@@ -510,8 +529,12 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                 }
                 Preconditions.checkArgument(table.get() instanceof OlapTableStream);
                 OlapTableStream stream = (OlapTableStream) table.get();
-                if (selector != null
-                        && !selector.test(db.get().getFullName(), stream.getName(), stream.getId(), null)) {
+                String dbName = db.get().getFullName();
+                String streamName = stream.getName();
+                if (!hasShowStreamPriv(currentUserIdentity, dbName, streamName)) {
+                    continue;
+                }
+                if (selector != null && !selector.test(dbName, streamName, stream.getId(), null)) {
                     continue;
                 }
                 if (!stream.readLockIfExist()) {

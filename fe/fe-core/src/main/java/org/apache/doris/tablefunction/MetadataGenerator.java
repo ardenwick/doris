@@ -2285,15 +2285,24 @@ public class MetadataGenerator {
     }
 
     private static TFetchSchemaTableDataResult streamMetadataResult(TSchemaTableRequestParams params) {
+        if (!params.isSetCurrentUserIdent()) {
+            return errorResult("current user ident is not set.");
+        }
+        UserIdentity currentUserIdentity = UserIdentity.fromThrift(params.getCurrentUserIdent());
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
         List<TRow> dataBatch = Lists.newArrayList();
-        Env.getCurrentEnv().getTableStreamManager().fillTableStreamValuesMetadataResult(dataBatch);
+        Env.getCurrentEnv().getTableStreamManager()
+                .fillTableStreamValuesMetadataResult(dataBatch, currentUserIdentity);
         result.setDataBatch(dataBatch);
         result.setStatus(new TStatus(TStatusCode.OK));
         return result;
     }
 
     private static TFetchSchemaTableDataResult streamConsumptionMetadataResult(TSchemaTableRequestParams params) {
+        if (!params.isSetCurrentUserIdent()) {
+            return errorResult("current user ident is not set.");
+        }
+        UserIdentity currentUserIdentity = UserIdentity.fromThrift(params.getCurrentUserIdent());
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
         List<TRow> dataBatch = Lists.newArrayList();
         // Decode the planner predicates carried back by BE. Conversion failures only disable FE pruning.
@@ -2309,7 +2318,8 @@ public class MetadataGenerator {
         try {
             // Keep unfiltered scans on the direct path without allocating a selector or partition snapshots.
             if (conjuncts.isEmpty()) {
-                Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(dataBatch);
+                Env.getCurrentEnv().getTableStreamManager()
+                        .fillStreamConsumptionValuesMetadataResult(dataBatch, currentUserIdentity);
                 result.setDataBatch(dataBatch);
                 result.setStatus(new TStatus(TStatusCode.OK));
                 return result;
@@ -2336,7 +2346,7 @@ public class MetadataGenerator {
             }
             // Bind each candidate's metadata values in the selector; unsupported predicates remain for BE filtering.
             Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(
-                    dataBatch, new TableStreamManager.StreamConsumptionSelector() {
+                    dataBatch, currentUserIdentity, new TableStreamManager.StreamConsumptionSelector() {
                         @Override
                         public boolean test(String dbName, String streamName, long streamId, String unit) {
                             List<Expression> currentConjuncts = unit == null ? streamConjuncts : unitConjuncts;

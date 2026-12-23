@@ -21,6 +21,7 @@ import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
@@ -180,7 +181,7 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
             AtomicBoolean unitSelected = new AtomicBoolean(false);
             List<TRow> cloudRows = new ArrayList<>();
             Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(
-                    cloudRows, (dbName, streamName, streamId, unit) -> {
+                    cloudRows, UserIdentity.ROOT, (dbName, streamName, streamId, unit) -> {
                         if (unit != null) {
                             unitSelected.set(true);
                             Assertions.assertEquals(0, streamLock.getReadHoldCount());
@@ -210,6 +211,7 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
                     .allMatch(row -> row.getColumnValue().get(2).getLongVal() == secondStream.getId()));
 
             TSchemaTableRequestParams invalidParams = new TSchemaTableRequestParams();
+            invalidParams.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
             invalidParams.setFrontendConjuncts("{");
             result = MetadataGenerator.getSchemaTableData(new TFetchSchemaTableDataRequest()
                     .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
@@ -236,6 +238,7 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
 
     private TFetchSchemaTableDataRequest newConsumptionRequest(String dbName, String streamName) {
         TSchemaTableRequestParams params = new TSchemaTableRequestParams();
+        params.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
         params.setFrontendConjuncts(GsonUtils.GSON.toJson(List.of(
                 new BinaryPredicate(BinaryPredicate.Operator.EQ,
                         new SlotRef(null, "DB_NAME"), new StringLiteral(dbName)),
@@ -252,6 +255,7 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
 
     private TFetchSchemaTableDataRequest newStreamIdConsumptionRequest(long streamId) {
         TSchemaTableRequestParams params = new TSchemaTableRequestParams();
+        params.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
         params.setFrontendConjuncts(GsonUtils.GSON.toJson(List.of(
                 new BinaryPredicate(BinaryPredicate.Operator.EQ,
                         new SlotRef(null, "STREAM_ID"), new IntLiteral(streamId)))));
