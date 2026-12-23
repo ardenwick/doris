@@ -18,6 +18,7 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -34,6 +35,7 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanNodeId;
@@ -51,6 +53,7 @@ import org.apache.commons.lang3.StringUtils;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -86,8 +89,8 @@ public class TableChangelogFunction extends TableValuedFunctionIf {
             validParams.put(key, e.getValue());
         }
 
-        this.tableName = StringUtils.trimToEmpty(validParams.get(TABLE));
-        if (Strings.isNullOrEmpty(tableName)) {
+        String requestedTableName = StringUtils.trimToEmpty(validParams.get(TABLE));
+        if (Strings.isNullOrEmpty(requestedTableName)) {
             throw new AnalysisException("'table' is required for changelog");
         }
 
@@ -101,7 +104,6 @@ public class TableChangelogFunction extends TableValuedFunctionIf {
         if (db.isEmpty()) {
             throw new AnalysisException("'db' is required for changelog");
         }
-        this.dbName = db;
 
         this.partitionNamesInfo = parsePartitionNamesInfo(validParams.get(PARTITION));
         this.specifiedTabletIds = parseTabletIds(validParams.get(TABLET));
@@ -109,16 +111,18 @@ public class TableChangelogFunction extends TableValuedFunctionIf {
         DatabaseIf<?> dbIf;
         TableIf tableIf;
         try {
-            dbIf = Env.getCurrentEnv().getInternalCatalog().getDbOrMetaException(dbName);
-            tableIf = dbIf.getTableOrMetaException(tableName, TableType.OLAP);
+            dbIf = Env.getCurrentEnv().getInternalCatalog().getDbOrMetaException(db);
+            tableIf = dbIf.getTableOrMetaException(requestedTableName, TableType.OLAP);
         } catch (MetaNotFoundException e) {
             throw new AnalysisException(e.getMessage(), e);
         }
         if (!(tableIf instanceof OlapTable)) {
-            throw new AnalysisException("changelog only supports OLAP table, table=" + tableName);
+            throw new AnalysisException("changelog only supports OLAP table, table=" + requestedTableName);
         }
 
         this.originTable = (OlapTable) tableIf;
+        this.dbName = dbIf.getFullName();
+        this.tableName = originTable.getName();
         originTable.readLock();
         try {
             if (originTable.isLegacyChangelog()) {
@@ -135,11 +139,47 @@ public class TableChangelogFunction extends TableValuedFunctionIf {
 
     @Override
     public void checkAuth(ConnectContext ctx) {
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME,
+        AccessControllerManager accessManager = Env.getCurrentEnv().getAccessManager();
+        if (!accessManager.checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME,
                 dbName, tableName, PrivPredicate.SELECT)) {
             String message = ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR.formatErrorMsg(
                     PrivPredicate.SELECT.getPrivs().toString(), tableName);
             throw new org.apache.doris.nereids.exceptions.AnalysisException(message);
+        }
+        refuseDataPolicies(ctx, accessManager);
+    }
+
+    /**
+     * Refuses changelog() while a row policy or a data mask applies to the user on the base table:
+     * a scan of the base table applies them via LogicalCheckPolicy, and changelog() bypasses it and
+     * also exposes before-image columns. The literal root and admin accounts are subject to neither,
+     * as in {@code LogicalCheckPolicy#findPolicy}.
+     */
+    private void refuseDataPolicies(ConnectContext ctx, AccessControllerManager accessManager) {
+        UserIdentity user = ctx.getCurrentUserIdentity();
+        if (user.isSystemUser()) {
+            return;
+        }
+        if (!accessManager.evalRowFilterPolicies(user, InternalCatalog.INTERNAL_CATALOG_NAME,
+                dbName, tableName).isEmpty()) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                    NAME + "() is not supported on table '" + dbName + "." + tableName
+                            + "' while row policies apply to it for the current user");
+        }
+        Set<String> columns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        originTable.readLock();
+        try {
+            for (Column column : originTable.getBaseSchema(true)) {
+                columns.add(column.getName());
+            }
+        } finally {
+            originTable.readUnlock();
+        }
+        if (!accessManager.evalDataMaskPolicies(user, InternalCatalog.INTERNAL_CATALOG_NAME,
+                dbName, tableName, columns).isEmpty()) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                    NAME + "() is not supported on table '" + dbName + "." + tableName
+                            + "' while data masking policies apply to it for the current user");
         }
     }
 
