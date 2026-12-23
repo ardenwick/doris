@@ -1178,6 +1178,10 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             }
             for (TTabletCommitInfo ci : subTransactionState.getTabletCommitInfos()) {
                 TabletMeta tabletMeta = tabletToTabletMeta.get(ci.getTabletId());
+                if (tabletMeta == null) {
+                    // Skip tablets excluded by getPartitionInfo (e.g. changelog tablets).
+                    continue;
+                }
                 long partitionId = tabletMeta.getPartitionId();
                 List<Long> subTxnIds = partitionToSubTxnIds.computeIfAbsent(partitionId, k -> Lists.newArrayList());
                 if (!subTxnIds.contains(subTransactionState.getSubTransactionId())) {

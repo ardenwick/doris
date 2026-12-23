@@ -36,6 +36,8 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.CloudOlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStream;
@@ -82,6 +84,7 @@ import org.apache.doris.thrift.TCloudVersionInfo;
 import org.apache.doris.thrift.TFrontendSyncCloudVersionRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
@@ -1459,6 +1462,70 @@ public class CloudGlobalTransactionMgrTest {
             Config.calc_delete_bitmap_get_versions_in_batch = previousBatch;
             Config.calc_delete_bitmap_get_versions_waiting_for_pending_txns = previousWait;
         }
+    }
+
+    @Test
+    public void testGetPartitionSubTxnIdsSkipsChangelogTablets() throws Exception {
+        long tableId = 3000L;
+        long partitionId = 3001L;
+        long baseIndexId = 3002L;
+        long changelogIndexId = 3003L;
+        long baseTabletId = 3010L;
+        long changelogTabletId = 3011L;
+        long backendId = 10001L;
+
+        MaterializedIndex baseIndex = new MaterializedIndex(baseIndexId, MaterializedIndex.IndexState.NORMAL);
+        baseIndex.appendTablets(List.of(new LocalTablet(baseTabletId)));
+        OlapTable mowTable = new OlapTable(tableId, "mow_changelog_tbl", List.of(), KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new RandomDistributionInfo(1));
+        CloudPartition partition = new CloudPartition(partitionId, "p1", baseIndex,
+                new RandomDistributionInfo(1), CatalogTestUtil.testDbId1, tableId);
+        addChangelogIndex(partition, changelogIndexId, changelogTabletId);
+        mowTable.addPartition(partition);
+
+        TabletInvertedIndex invertedIndex = masterEnv.getTabletInvertedIndex();
+        invertedIndex.addTablet(baseTabletId, new TabletMeta(CatalogTestUtil.testDbId1, tableId, partitionId,
+                baseIndexId, 0, TStorageMedium.HDD, false));
+        invertedIndex.addTablet(changelogTabletId, new TabletMeta(CatalogTestUtil.testDbId1, tableId, partitionId,
+                changelogIndexId, 0, TStorageMedium.HDD, false));
+
+        List<TabletCommitInfo> tabletCommitInfos = List.of(
+                new TabletCommitInfo(baseTabletId, backendId),
+                new TabletCommitInfo(changelogTabletId, backendId));
+        DeleteBitmapUpdateLockContext lockContext = new DeleteBitmapUpdateLockContext(100L);
+
+        Method getPartitionInfo = CloudGlobalTransactionMgr.class.getDeclaredMethod(
+                "getPartitionInfo", List.class, List.class, DeleteBitmapUpdateLockContext.class);
+        getPartitionInfo.setAccessible(true);
+        getPartitionInfo.invoke(masterTransMgr, List.of(mowTable), tabletCommitInfos, lockContext);
+
+        Assertions.assertTrue(lockContext.getTabletToTabletMeta().containsKey(baseTabletId));
+        Assertions.assertFalse(lockContext.getTabletToTabletMeta().containsKey(changelogTabletId));
+
+        OlapTable nonMowTable = new OlapTable(4000L, "dup_tbl", List.of(), KeysType.DUP_KEYS,
+                new PartitionInfo(), new RandomDistributionInfo(1));
+        List<SubTransactionState> subTransactionStates = List.of(
+                new SubTransactionState(201L, mowTable,
+                        List.of(new TTabletCommitInfo(baseTabletId, backendId),
+                                new TTabletCommitInfo(changelogTabletId, backendId)),
+                        SubTransactionState.SubTransactionType.INSERT),
+                new SubTransactionState(202L, mowTable,
+                        List.of(new TTabletCommitInfo(changelogTabletId, backendId),
+                                new TTabletCommitInfo(baseTabletId, backendId)),
+                        SubTransactionState.SubTransactionType.INSERT),
+                new SubTransactionState(203L, nonMowTable,
+                        List.of(new TTabletCommitInfo(4010L, backendId)),
+                        SubTransactionState.SubTransactionType.INSERT));
+
+        Method getPartitionSubTxnIds = CloudGlobalTransactionMgr.class.getDeclaredMethod(
+                "getPartitionSubTxnIds", List.class, Map.class, Map.class);
+        getPartitionSubTxnIds.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<Long, List<Long>> partitionToSubTxnIds = (Map<Long, List<Long>>) getPartitionSubTxnIds.invoke(
+                masterTransMgr, subTransactionStates,
+                lockContext.getTableToTabletList(), lockContext.getTabletToTabletMeta());
+
+        Assertions.assertEquals(Map.of(partitionId, List.of(201L, 202L)), partitionToSubTxnIds);
     }
 
     private CloudPartition addCloudPartition(long tableId) throws Exception {
